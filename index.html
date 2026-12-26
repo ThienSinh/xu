@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#07070d">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Xu">
+  <title>Xu · Chi tiêu</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">₫</div>
+        <div>
+          <div class="hello" id="hello">Xin chào</div>
+          <div class="today-line">Hôm nay <b class="num" id="todayTotal">0₫</b></div>
+        </div>
+      </div>
+      <button class="icon-btn" id="btnSettings" aria-label="Cài đặt">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      </button>
+    </header>
+
+    <main id="views">
+      <section class="view active" id="view-add">
+        <div class="card month-card">
+          <div class="mc-row">
+            <div>
+              <div class="mc-label" id="mcLabel">Đã chi tháng này</div>
+              <div class="mc-total num" id="mcTotal">0₫</div>
+            </div>
+            <div class="ring" id="budgetRing">
+              <svg viewBox="0 0 58 58">
+                <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#ff5caa"/></linearGradient></defs>
+                <circle class="track" cx="29" cy="29" r="24" fill="none" stroke-width="6"/>
+                <circle class="prog" cx="29" cy="29" r="24" fill="none" stroke-width="6" stroke-linecap="round" stroke="url(#ringGrad)" stroke-dasharray="150.8" stroke-dashoffset="150.8"/>
+              </svg>
+              <div class="ring-text num">0%</div>
+            </div>
+          </div>
+          <div class="mc-sub" id="mcSub"></div>
+        </div>
+
+        <div class="amount-area">
+          <div class="amount num empty" id="amount"><span id="amtMain">0</span><span class="amt-ghost" id="amtGhost"></span><span class="amt-cur">₫</span></div>
+          <div class="amount-hint" id="amtHint">Nhập số tiền → chạm danh mục để lưu</div>
+          <div class="meta-row">
+            <label class="chip date-chip" id="dateChip">📅 <span id="dateLabel">Hôm nay</span><input type="date" id="dateInput" aria-label="Chọn ngày"></label>
+            <label class="chip note-chip">✏️ <input id="noteInput" maxlength="60" placeholder="Ghi chú…" autocomplete="off" enterkeyhint="done"></label>
+          </div>
+        </div>
+
+        <div class="quick-row" id="quickRow"></div>
+        <div class="cat-grid" id="catGrid"></div>
+        <div class="keypad" id="keypad"></div>
+      </section>
+
+      <section class="view" id="view-stats">
+        <div class="seg" id="periodSeg">
+          <span class="seg-thumb" style="transform:translateX(100%)"></span>
+          <button data-p="week">Tuần</button>
+          <button data-p="month" class="active">Tháng</button>
+          <button data-p="year">Năm</button>
+        </div>
+        <div class="period-nav">
+          <button id="prevPeriod" aria-label="Kỳ trước">‹</button>
+          <div id="periodLabel">—</div>
+          <button id="nextPeriod" aria-label="Kỳ sau">›</button>
+        </div>
+        <div class="stack">
+          <div class="card hero-stat">
+            <div class="card-title">Tổng chi</div>
+            <div class="big num" id="statTotal">0₫</div>
+            <span class="delta" id="statDelta"></span>
+          </div>
+          <div class="card">
+            <div class="card-title"><span>Diễn biến</span><span class="bars-tip" id="barTip"></span></div>
+            <div class="bars" id="barChart"></div>
+          </div>
+          <div class="card">
+            <div class="card-title">Theo danh mục</div>
+            <div class="donut-wrap"><div class="donut" id="donut"></div><ul class="legend" id="legend"></ul></div>
+          </div>
+          <div class="insights" id="insights"></div>
+          <div class="card">
+            <div class="card-title">Nhịp chi tiêu 15 tuần</div>
+            <div id="heatmap"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-history">
+        <div class="search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="searchInput" type="search" placeholder="Tìm ghi chú, danh mục, số tiền…" autocomplete="off">
+        </div>
+        <div class="filter-chips" id="catFilter"></div>
+        <div id="historyList"></div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <div class="tab-indicator"></div>
+      <button class="tab active" data-tab="add">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
+        <span>Ghi</span>
+      </button>
+      <button class="tab" data-tab="stats">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M6 17v-5M11 17V6M16 17v-8M20 17v-3"/></svg>
+        <span>Thống kê</span>
+      </button>
+      <button class="tab" data-tab="history">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>Lịch sử</span>
+      </button>
+    </nav>
+  </div>
+
+  <div class="sheet-backdrop" id="backdrop"></div>
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-grab"><div class="sheet-handle"></div></div>
+    <div id="sheetBody"></div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <div id="fx" aria-hidden="true"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

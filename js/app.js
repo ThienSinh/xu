@@ -1,0 +1,756 @@
+import * as store from './store.js';
+import { CATEGORIES, catById } from './store.js';
+import {
+  DAY, WD_SHORT, WD_FULL, fmt, fmtShort, fmtDigits, startOfDay, startOfWeek, startOfMonth,
+  startOfYear, addDays, addMonths, daysInMonth, ddmm, dayLabel, timeHM, toDateInputValue,
+  fromDateInputValue, toDateTimeInputValue, sumRange, escapeHTML, norm, haptic, animateNumber,
+} from './utils.js';
+import { bars, donut, heatmap } from './charts.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const finePointer = () => matchMedia('(pointer: fine)').matches;
+const parseDigits = s => parseInt(String(s).replace(/\D/g, '') || '0', 10);
+const catVars = c => `--c1:${c.color};--c2:${c.color2}`;
+
+const ICONS = {
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><path d="M17 9l-6 6M11 9l6 6"/></svg>',
+};
+const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '000', '0', 'back'];
+const TABS = ['add', 'stats', 'history'];
+const PERIODS = ['week', 'month', 'year'];
+const PREV_SAME = { week: 'cùng kỳ tuần trước', month: 'cùng kỳ tháng trước', year: 'cùng kỳ năm trước' };
+const PREV_FULL = { week: 'tuần trước', month: 'tháng trước', year: 'năm trước' };
+
+const ui = { raw: '', dateTs: null, tab: 'add', period: 'month', anchor: new Date(), histCat: 'all', histQuery: '', histLimit: 120 };
+let lastSwipeAt = 0;
+let suppressBackClick = false;
+let toastTimer = null;
+
+function retrigger(el, cls) {
+  el.classList.remove('bump', 'shake', 'fly', 'hit');
+  void el.offsetWidth;
+  el.classList.add(cls);
+}
+
+/* =================== ENTRY (Ghi) =================== */
+function effectiveAmount() {
+  const n = parseDigits(ui.raw);
+  if (!n) return 0;
+  return store.getSettings().quickK && n < 1000 ? n * 1000 : n;
+}
+
+function renderAmount(bump = true) {
+  const el = $('#amount');
+  const n = parseDigits(ui.raw);
+  const ghost = n && store.getSettings().quickK && n < 1000 ? '.000' : '';
+  const main = n ? fmtDigits(n) : '0';
+  $('#amtMain').textContent = main;
+  $('#amtGhost').textContent = ghost;
+  const len = main.length + ghost.length;
+  el.classList.toggle('empty', !n);
+  el.classList.toggle('long', len > 9 && len <= 12);
+  el.classList.toggle('xlong', len > 12);
+  $('#catGrid').classList.toggle('ready', n > 0);
+  $('#amtHint').textContent = n ? 'Chạm một danh mục để lưu ngay ✨' : 'Nhập số tiền → chạm danh mục để lưu';
+  if (bump) retrigger(el, 'bump');
+}
+
+function pressKey(k) {
+  haptic();
+  if (k === 'back') ui.raw = ui.raw.slice(0, -1);
+  else if (k === '000' || k === '0') { if (ui.raw) ui.raw += k; }
+  else ui.raw += k;
+  if (ui.raw.length > 11) ui.raw = ui.raw.slice(0, 11);
+  renderAmount();
+}
+
+function flashKey(k) {
+  const b = $(`.key[data-k="${k}"]`);
+  if (!b) return;
+  b.classList.add('pressed');
+  setTimeout(() => b.classList.remove('pressed'), 120);
+}
+
+function buildKeypad() {
+  const kp = $('#keypad');
+  kp.innerHTML = KEYS.map(k => (k === 'back'
+    ? `<button class="key fn" data-k="back" aria-label="Xoá">${ICONS.back}</button>`
+    : `<button class="key${k === '000' ? ' fn' : ''}" data-k="${k}">${k}</button>`)).join('');
+  kp.addEventListener('click', e => {
+    const b = e.target.closest('.key');
+    if (!b) return;
+    if (b.dataset.k === 'back' && suppressBackClick) { suppressBackClick = false; return; }
+    pressKey(b.dataset.k);
+  });
+  const back = $('[data-k="back"]', kp);
+  let timer = null;
+  back.addEventListener('pointerdown', () => {
+    suppressBackClick = false;
+    clearTimeout(timer);
+    timer = setTimeout(() => { ui.raw = ''; renderAmount(); haptic(25); suppressBackClick = true; }, 450);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => back.addEventListener(ev, () => clearTimeout(timer)));
+}
+
+function buildCatGrid() {
+  const g = $('#catGrid');
+  g.innerHTML = CATEGORIES.map((c, i) => `<button class="cat" data-cat="${c.id}" style="${catVars(c)};--i:${i}"><span class="ic">${c.emoji}</span><span class="nm">${c.name}</span></button>`).join('');
+  g.addEventListener('click', e => {
+    const b = e.target.closest('.cat');
+    if (b) commit(b.dataset.cat, b);
+  });
+}
+
+function withCurrentTime(dayTs) {
+  const d = new Date(dayTs), now = new Date();
+  d.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), 0);
+  return d.getTime();
+}
+
+function commit(catId, btn) {
+  const amount = effectiveAmount();
+  if (!amount) {
+    retrigger($('#amount'), 'shake');
+    toast('Nhập số tiền trước nhé 👆');
+    return;
+  }
+  const ts = ui.dateTs ? withCurrentTime(ui.dateTs) : Date.now();
+  const entry = store.addEntry({ amount, cat: catId, note: $('#noteInput').value, ts });
+  if (!entry) return;
+  const c = catById(catId);
+  burst(btn, c, amount);
+  retrigger(btn, 'hit');
+  retrigger($('#amount'), 'fly');
+  haptic(20);
+  ui.raw = '';
+  ui.dateTs = null;
+  $('#noteInput').value = '';
+  $('#noteInput').blur();
+  setTimeout(() => renderAmount(false), 290);
+  renderDateChip();
+  const when = ts < startOfDay(Date.now()).getTime() ? ` · ${dayLabel(ts, true)}` : '';
+  toast(`${c.emoji} Đã lưu <b>${fmt(amount)}</b>${when}`, 'Hoàn tác', () => {
+    store.removeEntry(entry.id);
+    toast('↩️ Đã hoàn tác');
+  });
+}
+
+function burst(btn, c, amount) {
+  if (reduceMotion()) return;
+  const r = btn.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const fx = $('#fx');
+  const N = 16;
+  for (let i = 0; i < N; i++) {
+    const p = document.createElement('span');
+    const isEmoji = i % 4 === 0;
+    p.className = 'particle' + (isEmoji ? '' : ' dotp');
+    if (isEmoji) p.textContent = c.emoji; else p.style.background = i % 2 ? c.color : c.color2;
+    fx.appendChild(p);
+    const ang = (Math.PI * 2 * i) / N + Math.random() * 0.5;
+    const dist = 50 + Math.random() * 70;
+    const tx = Math.cos(ang) * dist, ty = Math.sin(ang) * dist - 40;
+    const anim = p.animate([
+      { transform: `translate(${cx}px, ${cy}px) translate(-50%, -50%) scale(.4)`, opacity: 1 },
+      { transform: `translate(${cx + tx}px, ${cy + ty}px) translate(-50%, -50%) scale(1)`, opacity: 1, offset: 0.6 },
+      { transform: `translate(${cx + tx * 1.1}px, ${cy + ty + 40}px) translate(-50%, -50%) scale(.6)`, opacity: 0 },
+    ], { duration: 800 + Math.random() * 300, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    anim.onfinish = () => p.remove();
+  }
+  const lbl = document.createElement('span');
+  lbl.className = 'particle float-amt num';
+  lbl.textContent = '-' + fmtShort(amount);
+  fx.appendChild(lbl);
+  const a = lbl.animate([
+    { transform: `translate(${cx}px, ${r.top}px) translate(-50%, -50%) scale(.6)`, opacity: 0 },
+    { transform: `translate(${cx}px, ${r.top - 40}px) translate(-50%, -50%) scale(1.1)`, opacity: 1, offset: 0.3 },
+    { transform: `translate(${cx}px, ${r.top - 110}px) translate(-50%, -50%) scale(1)`, opacity: 0 },
+  ], { duration: 1100, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  a.onfinish = () => lbl.remove();
+}
+
+function renderDateChip() {
+  const input = $('#dateInput');
+  $('#dateLabel').textContent = ui.dateTs ? dayLabel(ui.dateTs, true) : 'Hôm nay';
+  $('#dateChip').classList.toggle('active', !!ui.dateTs);
+  input.max = toDateInputValue(Date.now());
+  input.value = toDateInputValue(ui.dateTs || Date.now());
+}
+
+function onDateChange() {
+  const v = $('#dateInput').value;
+  if (!v) ui.dateTs = null;
+  else {
+    const ts = fromDateInputValue(v);
+    ui.dateTs = ts >= startOfDay(Date.now()).getTime() ? null : ts;
+  }
+  renderDateChip();
+  haptic();
+}
+
+function renderMonthCard() {
+  const now = new Date();
+  const entries = store.getEntries();
+  const mFrom = startOfMonth(now).getTime();
+  const mTo = addMonths(now, 1).getTime();
+  const monthTotal = sumRange(entries, mFrom, mTo);
+  const dFrom = startOfDay(now).getTime();
+  const todayTotal = sumRange(entries, dFrom, dFrom + DAY);
+  $('#mcLabel').textContent = `Đã chi tháng ${now.getMonth() + 1}`;
+  animateNumber($('#mcTotal'), monthTotal);
+  animateNumber($('#todayTotal'), todayTotal);
+  const budget = store.getState().budget;
+  const ring = $('#budgetRing');
+  const sub = $('#mcSub');
+  if (budget > 0) {
+    const pct = monthTotal / budget;
+    const C = 2 * Math.PI * 24;
+    const prog = $('.prog', ring);
+    prog.style.strokeDasharray = String(C);
+    prog.style.strokeDashoffset = String(C * (1 - Math.min(pct, 1)));
+    prog.setAttribute('stroke', pct >= 1 ? '#ff5c7a' : 'url(#ringGrad)');
+    $('.ring-text', ring).textContent = Math.round(pct * 100) + '%';
+    ring.style.display = '';
+    const left = budget - monthTotal;
+    const daysLeft = daysInMonth(now) - now.getDate() + 1;
+    sub.innerHTML = left >= 0
+      ? `Còn <b>${fmt(left)}</b> · khoảng <b>${fmtShort(left / daysLeft)}</b>/ngày`
+      : `⚠️ Vượt ngân sách <b style="color:var(--bad)">${fmt(-left)}</b>`;
+  } else {
+    ring.style.display = 'none';
+    sub.innerHTML = `TB <b>${fmtShort(monthTotal / now.getDate())}</b>/ngày · đặt ngân sách trong ⚙︎`;
+  }
+}
+
+function renderQuick() {
+  const since = Date.now() - 90 * DAY;
+  const counts = new Map();
+  for (const e of store.getEntries()) {
+    if (e.ts < since) break;
+    if (e.amount >= 1000) counts.set(e.amount, (counts.get(e.amount) || 0) + 1);
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, 6).map(x => x[0]);
+  for (const d of [20000, 30000, 50000, 100000, 200000, 500000]) {
+    if (top.length >= 6) break;
+    if (!top.includes(d)) top.push(d);
+  }
+  top.sort((a, b) => a - b);
+  $('#quickRow').innerHTML = top.map(v => `<button class="quick num" data-v="${v}">${fmtShort(v)}</button>`).join('');
+}
+
+/* =================== STATS =================== */
+function periodRange() {
+  const a = ui.anchor;
+  let from, to, prevFrom, label;
+  if (ui.period === 'week') {
+    from = startOfWeek(a); to = addDays(from, 7); prevFrom = addDays(from, -7);
+    label = `${ddmm(from)} – ${ddmm(addDays(to, -1))}`;
+  } else if (ui.period === 'month') {
+    from = startOfMonth(a); to = addMonths(from, 1); prevFrom = addMonths(from, -1);
+    label = `Tháng ${from.getMonth() + 1}, ${from.getFullYear()}`;
+  } else {
+    from = startOfYear(a); to = new Date(from.getFullYear() + 1, 0, 1); prevFrom = new Date(from.getFullYear() - 1, 0, 1);
+    label = `Năm ${from.getFullYear()}`;
+  }
+  return { from, to, prevFrom, label };
+}
+
+function groupByCat(list) {
+  const m = new Map();
+  for (const e of list) m.set(e.cat, (m.get(e.cat) || 0) + e.amount);
+  return [...m.entries()].map(([id, value]) => ({ ...catById(id), value })).sort((a, b) => b.value - a.value);
+}
+
+function barData(list, from, to) {
+  const now = new Date();
+  const today = startOfDay(now).getTime();
+  if (ui.period === 'year') {
+    const y = from.getFullYear();
+    const arr = Array.from({ length: 12 }, (_, m) => ({
+      label: 'T' + (m + 1), tip: `Tháng ${m + 1}/${y}`, value: 0,
+      hl: y === now.getFullYear() && m === now.getMonth(),
+      future: y > now.getFullYear() || (y === now.getFullYear() && m > now.getMonth()),
+    }));
+    for (const e of list) arr[new Date(e.ts).getMonth()].value += e.amount;
+    return arr;
+  }
+  const n = Math.round((to - from) / DAY);
+  const arr = [];
+  for (let i = 0; i < n; i++) {
+    const d = addDays(from, i), k = d.getTime();
+    arr.push({
+      label: ui.period === 'week' ? WD_SHORT[d.getDay()] : (i === 0 || (i + 1) % 5 === 0 ? String(i + 1) : ''),
+      tip: dayLabel(k, true), value: 0, hl: k === today, future: k > today,
+    });
+  }
+  for (const e of list) {
+    const i = Math.round((startOfDay(e.ts).getTime() - from.getTime()) / DAY);
+    if (arr[i]) arr[i].value += e.amount;
+  }
+  return arr;
+}
+
+function streak(all) {
+  const days = new Set(all.map(e => startOfDay(e.ts).getTime()));
+  let d = startOfDay(new Date());
+  if (!days.has(d.getTime())) d = addDays(d, -1);
+  let n = 0;
+  while (days.has(d.getTime())) { n++; d = addDays(d, -1); }
+  return n;
+}
+
+function topWeekday(all) {
+  const since = startOfDay(new Date()).getTime() - 89 * DAY;
+  const sums = Array(7).fill(0);
+  let cnt = 0;
+  for (const e of all) {
+    if (e.ts < since) break;
+    sums[new Date(e.ts).getDay()] += e.amount;
+    cnt++;
+  }
+  if (cnt < 5) return null;
+  let best = 0;
+  for (let i = 1; i < 7; i++) if (sums[i] > sums[best]) best = i;
+  return { day: best, avg: sums[best] / (90 / 7) };
+}
+
+function renderInsights(list, total, from, to, all) {
+  const now = Date.now();
+  const f = from.getTime(), t = to.getTime();
+  const elapsedDays = Math.max(1, Math.ceil((Math.min(now, t) - f) / DAY));
+  const avg = total / elapsedDays;
+  const cards = [];
+  cards.push({ e: '📊', l: 'Trung bình / ngày', v: fmt(avg), s: `trong ${elapsedDays} ngày` });
+  cards.push({ e: '🧾', l: 'Số giao dịch', v: String(list.length), s: list.length ? `TB ${fmtShort(total / list.length)}/lần` : '—' });
+  if (list.length) {
+    const big = list.reduce((a, b) => (b.amount > a.amount ? b : a));
+    const bc = catById(big.cat);
+    cards.push({ e: bc.emoji, l: 'Khoản lớn nhất', v: fmt(big.amount), s: `${big.note ? escapeHTML(big.note) + ' · ' : ''}${dayLabel(big.ts, true)}` });
+    const top = groupByCat(list)[0];
+    cards.push({ e: top.emoji, l: 'Tiêu nhiều nhất', v: top.name, s: `${Math.round(top.value / total * 100)}% tổng chi` });
+  }
+  if (ui.period === 'month' && now >= f && now < t) {
+    const proj = avg * daysInMonth(from);
+    const budget = store.getState().budget;
+    const s = budget
+      ? (proj > budget ? `⚠️ Có thể vượt ngân sách ${fmtShort(proj - budget)}` : `✅ Dưới ngân sách ${fmtShort(budget - proj)}`)
+      : 'nếu giữ nhịp chi như hiện tại';
+    cards.push({ e: '🔮', l: 'Dự báo cuối tháng', v: fmt(proj), s, wide: true });
+  }
+  cards.push({ e: '🔥', l: 'Chuỗi ghi chép', v: `${streak(all)} ngày`, s: 'liên tục có ghi chi tiêu' });
+  const wd = topWeekday(all);
+  if (wd) cards.push({ e: '📅', l: 'Ngày “đốt ví”', v: WD_FULL[wd.day], s: `TB ${fmtShort(wd.avg)} · 90 ngày qua` });
+  $('#insights').innerHTML = cards.map((c, i) => `<div class="ins${c.wide ? ' wide' : ''}" style="--i:${i}"><div class="ie">${c.e}</div><div class="il">${c.l}</div><div class="iv num">${c.v}</div><div class="is">${c.s}</div></div>`).join('');
+}
+
+function renderStats() {
+  const { from, to, prevFrom, label } = periodRange();
+  const all = store.getEntries();
+  const f = from.getTime(), t = to.getTime(), pf = prevFrom.getTime();
+  const now = Date.now();
+  const list = all.filter(e => e.ts >= f && e.ts < t);
+  const total = list.reduce((s, e) => s + e.amount, 0);
+  const isCurrent = now >= f && now < t;
+  const prevEnd = isCurrent ? Math.min(f, pf + (now - f)) : f;
+  const prevTotal = sumRange(all, pf, prevEnd);
+
+  $('#periodLabel').textContent = label;
+  $('#nextPeriod').disabled = t > now;
+  animateNumber($('#statTotal'), total, { from: 0 });
+
+  const d = $('#statDelta');
+  if (prevTotal > 0) {
+    const pct = (total - prevTotal) / prevTotal * 100;
+    const up = pct >= 0;
+    d.className = 'delta ' + (up ? 'up' : 'down');
+    d.textContent = `${up ? '▲' : '▼'} ${Math.abs(pct).toFixed(0)}% so với ${isCurrent ? PREV_SAME[ui.period] : PREV_FULL[ui.period]}`;
+  } else {
+    d.className = 'delta';
+    d.textContent = `${list.length} giao dịch`;
+  }
+
+  bars($('#barChart'), barData(list, from, to), $('#barTip'));
+  const byCat = groupByCat(list);
+  donut($('#donut'), byCat, total);
+  $('#legend').innerHTML = byCat.length
+    ? byCat.map((x, i) => `<li style="${catVars(x)};--i:${i}"><span class="dot"></span><span class="ln">${x.emoji} ${x.name}</span><span class="num">${fmtShort(x.value)}</span><span class="pc">${Math.round(x.value / total * 100)}%</span></li>`).join('')
+    : '<li style="--i:0" class="muted">Chưa có dữ liệu trong kỳ này</li>';
+  renderInsights(list, total, from, to, all);
+  heatmap($('#heatmap'), all, 15);
+}
+
+function setPeriod(p) {
+  ui.period = p;
+  ui.anchor = new Date();
+  $$('#periodSeg button').forEach(b => b.classList.toggle('active', b.dataset.p === p));
+  $('#periodSeg .seg-thumb').style.transform = `translateX(${PERIODS.indexOf(p) * 100}%)`;
+  renderStats();
+  haptic();
+}
+
+function shiftPeriod(dir) {
+  const a = ui.anchor;
+  if (ui.period === 'week') ui.anchor = addDays(startOfWeek(a), 7 * dir);
+  else if (ui.period === 'month') ui.anchor = addMonths(a, dir);
+  else ui.anchor = new Date(a.getFullYear() + dir, 0, 1);
+  renderStats();
+  haptic();
+}
+
+/* =================== HISTORY =================== */
+function buildHistFilters() {
+  const wrap = $('#catFilter');
+  wrap.innerHTML = `<button class="fchip active" data-cat="all">Tất cả</button>` +
+    CATEGORIES.map(c => `<button class="fchip" data-cat="${c.id}">${c.emoji} ${c.name}</button>`).join('');
+  wrap.addEventListener('click', e => {
+    const b = e.target.closest('.fchip');
+    if (!b) return;
+    ui.histCat = b.dataset.cat;
+    ui.histLimit = 120;
+    $$('.fchip', wrap).forEach(x => x.classList.toggle('active', x === b));
+    renderHistory(true);
+    haptic();
+  });
+}
+
+function matches(e, q) {
+  const c = catById(e.cat);
+  if (norm(e.note || '').includes(q) || norm(c.name).includes(q)) return true;
+  const digits = q.replace(/\D/g, '');
+  return digits.length > 0 && String(e.amount).includes(digits);
+}
+
+function itemHTML(e) {
+  const c = catById(e.cat);
+  return `<div class="item" data-id="${e.id}"><div class="item-del">Xoá 🗑</div><div class="item-row"><div class="ic" style="${catVars(c)}">${c.emoji}</div><div class="mid"><div class="t1">${e.note ? escapeHTML(e.note) : c.name}</div><div class="t2">${e.note ? c.name + ' · ' : ''}${timeHM(e.ts)}</div></div><div class="amt num">-${fmt(e.amount)}</div></div></div>`;
+}
+
+function renderHistory(animate = false) {
+  const list = $('#historyList');
+  list.classList.toggle('anim', animate);
+  const q = norm(ui.histQuery.trim());
+  const all = store.getEntries();
+  const filtered = all.filter(e => (ui.histCat === 'all' || e.cat === ui.histCat) && (!q || matches(e, q)));
+  if (!filtered.length) {
+    list.innerHTML = `<div class="empty"><div class="big-emoji">${all.length ? '🔍' : '🪙'}</div><div>${all.length ? 'Không tìm thấy khoản nào' : 'Chưa có khoản chi nào.<br>Qua tab <b>Ghi</b> để thêm khoản đầu tiên!'}</div></div>`;
+    return;
+  }
+  const shown = filtered.slice(0, ui.histLimit);
+  const dayTotals = new Map();
+  for (const e of filtered) {
+    const k = startOfDay(e.ts).getTime();
+    dayTotals.set(k, (dayTotals.get(k) || 0) + e.amount);
+  }
+  const groups = [];
+  let cur = null;
+  for (const e of shown) {
+    const k = startOfDay(e.ts).getTime();
+    if (!cur || cur.k !== k) { cur = { k, items: [] }; groups.push(cur); }
+    cur.items.push(e);
+  }
+  const sum = filtered.reduce((s, e) => s + e.amount, 0);
+  list.innerHTML = `<div class="hist-sum">${filtered.length} khoản · tổng <b>${fmt(sum)}</b></div>` +
+    groups.map((g, gi) => `<div class="day-group" style="animation-delay:${Math.min(gi, 8) * 40}ms"><div class="day-head"><span>${dayLabel(g.k)}</span><span class="num">${fmt(dayTotals.get(g.k))}</span></div><div class="day-items">${g.items.map(itemHTML).join('')}</div></div>`).join('') +
+    (filtered.length > shown.length ? `<button class="more-btn" id="moreBtn">Xem thêm (${filtered.length - shown.length})</button>` : '');
+}
+
+function deleteWithUndo(id) {
+  const e = store.removeEntry(id);
+  if (!e) return;
+  toast(`🗑 Đã xoá ${fmt(e.amount)}`, 'Hoàn tác', () => { store.restoreEntry(e); toast('↩️ Đã khôi phục'); });
+}
+
+function setupSwipe() {
+  const list = $('#historyList');
+  let row = null, startX = 0, startY = 0, dx = 0, active = false, pid = null;
+  list.addEventListener('pointerdown', e => {
+    const r = e.target.closest('.item-row');
+    if (!r) return;
+    row = r; startX = e.clientX; startY = e.clientY; dx = 0; active = false; pid = e.pointerId;
+  });
+  list.addEventListener('pointermove', e => {
+    if (!row || e.pointerId !== pid) return;
+    const mx = e.clientX - startX, my = e.clientY - startY;
+    if (!active) {
+      if (Math.abs(mx) > 8 && Math.abs(mx) > Math.abs(my) * 1.2) {
+        active = true;
+        row.classList.add('dragging');
+        try { row.setPointerCapture(pid); } catch { /* ignore */ }
+      } else if (Math.abs(my) > 10) { row = null; return; } else return;
+    }
+    dx = Math.min(0, mx);
+    const shown = dx < -120 ? -120 + (dx + 120) * 0.3 : dx;
+    row.style.transform = `translateX(${shown}px)`;
+  });
+  const end = e => {
+    if (!row || e.pointerId !== pid) return;
+    const r = row;
+    row = null;
+    if (!active) return;
+    r.classList.remove('dragging');
+    lastSwipeAt = Date.now();
+    if (dx < -90) {
+      const item = r.closest('.item');
+      r.style.transform = 'translateX(-100%)';
+      item.classList.add('removing');
+      haptic(15);
+      setTimeout(() => deleteWithUndo(item.dataset.id), 280);
+    } else {
+      r.style.transform = '';
+    }
+  };
+  list.addEventListener('pointerup', end);
+  list.addEventListener('pointercancel', end);
+}
+
+function openEdit(id) {
+  const e = store.getEntries().find(x => x.id === id);
+  if (!e) return;
+  let cat = e.cat;
+  openSheet(`
+    <h3>Sửa khoản chi</h3>
+    <div class="field"><label>Số tiền (₫)</label><input class="input big num" id="edAmount" inputmode="numeric" value="${fmtDigits(e.amount)}"></div>
+    <div class="field"><label>Danh mục</label><div class="cat-pick">${CATEGORIES.map(c => `<button class="cat${c.id === cat ? ' sel' : ''}" data-cat="${c.id}" style="${catVars(c)}"><span class="ic">${c.emoji}</span><span class="nm">${c.name}</span></button>`).join('')}</div></div>
+    <div class="field"><label>Ghi chú</label><input class="input" id="edNote" maxlength="60" value="${escapeHTML(e.note || '')}" placeholder="Không có"></div>
+    <div class="field"><label>Ngày & giờ</label><input class="input" id="edDate" type="datetime-local" value="${toDateTimeInputValue(e.ts)}"></div>
+    <div class="btn-row"><button class="btn danger" id="edDel">Xoá</button><button class="btn primary" id="edSave">Lưu thay đổi</button></div>
+  `, body => {
+    const amt = $('#edAmount', body);
+    amt.addEventListener('input', () => { const n = parseDigits(amt.value); amt.value = n ? fmtDigits(n) : ''; });
+    $('.cat-pick', body).addEventListener('click', ev => {
+      const b = ev.target.closest('.cat');
+      if (!b) return;
+      cat = b.dataset.cat;
+      $$('.cat-pick .cat', body).forEach(x => x.classList.toggle('sel', x === b));
+      haptic();
+    });
+    $('#edDel', body).onclick = () => { closeSheet(); deleteWithUndo(id); };
+    $('#edSave', body).onclick = () => {
+      const n = parseDigits(amt.value);
+      if (!n) { retrigger(amt, 'shake'); return; }
+      const dv = $('#edDate', body).value;
+      const ts = dv ? new Date(dv).getTime() : e.ts;
+      store.updateEntry(id, { amount: n, cat, note: $('#edNote', body).value.trim(), ts: Number.isFinite(ts) ? ts : e.ts });
+      closeSheet();
+      toast('✅ Đã cập nhật');
+    };
+  });
+}
+
+/* =================== SHEET / SETTINGS / TOAST =================== */
+function openSheet(html, onMount) {
+  const body = $('#sheetBody');
+  body.innerHTML = html;
+  $('#sheet').scrollTop = 0;
+  $('#sheet').classList.add('open');
+  $('#backdrop').classList.add('open');
+  if (onMount) onMount(body);
+}
+
+function closeSheet() {
+  $('#sheet').classList.remove('open');
+  $('#backdrop').classList.remove('open');
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+}
+
+function setupSheetDrag() {
+  const sheet = $('#sheet'), grab = $('.sheet-grab');
+  let y0 = null, dy = 0;
+  grab.addEventListener('pointerdown', e => {
+    y0 = e.clientY; dy = 0;
+    sheet.style.transition = 'none';
+    try { grab.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  });
+  grab.addEventListener('pointermove', e => {
+    if (y0 === null) return;
+    dy = Math.max(0, e.clientY - y0);
+    sheet.style.transform = `translateY(${dy}px)`;
+  });
+  const up = () => {
+    if (y0 === null) return;
+    y0 = null;
+    sheet.style.transition = '';
+    sheet.style.transform = '';
+    if (dy > 100) closeSheet();
+  };
+  grab.addEventListener('pointerup', up);
+  grab.addEventListener('pointercancel', up);
+}
+
+async function doExport() {
+  const name = `xu-backup-${toDateInputValue(Date.now())}.json`;
+  const file = new File([store.exportJSON()], name, { type: 'application/json' });
+  if (!finePointer() && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'Xu backup' }); return; } catch (err) { if (err && err.name === 'AbortError') return; }
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  toast('📦 Đã xuất file sao lưu');
+}
+
+function openSettings() {
+  const s = store.getState();
+  openSheet(`
+    <h3>Cài đặt</h3>
+    <div class="field"><label>Ngân sách mỗi tháng (₫)</label><input class="input num" id="stBudget" inputmode="numeric" placeholder="VD: 8.000.000" value="${s.budget ? fmtDigits(s.budget) : ''}"></div>
+    <div class="set-row"><div><div class="sl">Nhập nhanh ×1.000</div><div class="ss">Gõ 35 = 35.000₫ (khi số nhỏ hơn 1.000)</div></div><label class="switch"><input type="checkbox" id="stQuick" ${s.settings.quickK ? 'checked' : ''}><span></span></label></div>
+    <div class="set-row"><div><div class="sl">Sao lưu dữ liệu</div><div class="ss">Xuất file JSON để cất giữ</div></div><button class="set-btn" id="stExport">Xuất</button></div>
+    <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập lại từ file JSON đã xuất</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
+    <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">Thêm 60 ngày chi tiêu giả để xem thử</div></div><button class="set-btn" id="stDemo">Tạo</button></div>
+    <div class="set-row"><div><div class="sl">Xoá toàn bộ</div><div class="ss">Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
+    <div class="foot">Xu v1.0 · ${s.entries.length} khoản · dữ liệu chỉ lưu trên thiết bị này</div>
+  `, body => {
+    const b = $('#stBudget', body);
+    b.addEventListener('input', () => { const n = parseDigits(b.value); b.value = n ? fmtDigits(n) : ''; store.setBudget(n); });
+    $('#stQuick', body).addEventListener('change', ev => { store.setSetting('quickK', ev.target.checked); renderAmount(false); });
+    $('#stExport', body).onclick = doExport;
+    const file = $('#stFile', body);
+    $('#stImport', body).onclick = () => file.click();
+    file.addEventListener('change', async () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      try {
+        const text = await f.text();
+        if (confirm('Thay thế toàn bộ dữ liệu hiện tại bằng file này?')) {
+          const n = store.importJSON(text);
+          closeSheet();
+          toast(`📥 Đã khôi phục ${n} khoản`);
+        }
+      } catch (err) {
+        toast('⚠️ ' + (err instanceof SyntaxError ? 'File không hợp lệ' : (err.message || 'Không đọc được file')));
+      }
+      file.value = '';
+    });
+    $('#stDemo', body).onclick = () => {
+      if (!confirm('Thêm dữ liệu mẫu 60 ngày? (có thể xoá sau)')) return;
+      store.seedDemo();
+      closeSheet();
+      toast('✨ Đã tạo dữ liệu mẫu');
+    };
+    $('#stClear', body).onclick = () => {
+      if (!confirm('Xoá TOÀN BỘ khoản chi?')) return;
+      if (!confirm('Chắc chắn chứ? Không thể hoàn tác.')) return;
+      store.clearAll();
+      closeSheet();
+      toast('🗑 Đã xoá toàn bộ');
+    };
+  });
+}
+
+function toast(html, actionLabel = '', onAction = null) {
+  const t = $('#toast');
+  t.innerHTML = `<span class="tmsg">${html}</span><button>${actionLabel}</button>`;
+  $('button', t).onclick = () => {
+    clearTimeout(toastTimer);
+    t.classList.remove('show');
+    if (onAction) onAction();
+  };
+  t.classList.remove('show');
+  void t.offsetWidth;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), actionLabel ? 4500 : 2200);
+}
+
+/* =================== TABS / GLOBAL =================== */
+function setTab(tab) {
+  if (ui.tab === tab) {
+    if (tab !== 'add') $('#view-' + tab).scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+  ui.tab = tab;
+  $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
+  $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  $('.tab-indicator').style.transform = `translateX(${TABS.indexOf(tab) * 100}%)`;
+  if (tab === 'stats') renderStats();
+  if (tab === 'history') renderHistory(true);
+  haptic();
+}
+
+function renderGreeting() {
+  const h = new Date().getHours();
+  $('#hello').textContent = h < 11 ? 'Chào buổi sáng ☀️' : h < 14 ? 'Chào buổi trưa 🌤️' : h < 18 ? 'Chào buổi chiều ⛅' : 'Chào buổi tối 🌙';
+}
+
+function onKey(e) {
+  if (e.key === 'Escape') { closeSheet(); return; }
+  if ($('#sheet').classList.contains('open')) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (ui.tab !== 'add') return;
+  if (/^[0-9]$/.test(e.key)) { pressKey(e.key); flashKey(e.key); }
+  else if (e.key === 'Backspace') { e.preventDefault(); pressKey('back'); flashKey('back'); }
+}
+
+function onStoreChange() {
+  renderMonthCard();
+  renderQuick();
+  if (ui.tab === 'stats') renderStats();
+  if (ui.tab === 'history') renderHistory();
+}
+
+function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  if (['localhost', '127.0.0.1'].includes(location.hostname) || !window.isSecureContext) return;
+  navigator.serviceWorker.register('./sw.js').catch(err => console.warn('[xu] SW', err));
+}
+
+function init() {
+  buildKeypad();
+  buildCatGrid();
+  buildHistFilters();
+  setupSwipe();
+  setupSheetDrag();
+
+  $('#quickRow').addEventListener('click', e => {
+    const b = e.target.closest('.quick');
+    if (!b) return;
+    ui.raw = b.dataset.v;
+    renderAmount();
+    haptic();
+  });
+  const dateInput = $('#dateInput');
+  dateInput.addEventListener('change', onDateChange);
+  dateInput.addEventListener('click', () => { if (finePointer()) { try { dateInput.showPicker(); } catch { /* ignore */ } } });
+  $('#noteInput').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
+
+  $$('.tab').forEach(b => b.addEventListener('click', () => setTab(b.dataset.tab)));
+  $$('#periodSeg button').forEach(b => b.addEventListener('click', () => setPeriod(b.dataset.p)));
+  $('#prevPeriod').addEventListener('click', () => shiftPeriod(-1));
+  $('#nextPeriod').addEventListener('click', () => shiftPeriod(1));
+  $('#btnSettings').addEventListener('click', openSettings);
+  $('#backdrop').addEventListener('click', closeSheet);
+
+  $('#historyList').addEventListener('click', e => {
+    if (e.target.closest('#moreBtn')) { ui.histLimit += 200; renderHistory(); return; }
+    const item = e.target.closest('.item');
+    if (!item || Date.now() - lastSwipeAt < 400) return;
+    openEdit(item.dataset.id);
+  });
+  let searchTimer = null;
+  $('#searchInput').addEventListener('input', e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { ui.histQuery = e.target.value; ui.histLimit = 120; renderHistory(); }, 120);
+  });
+
+  document.addEventListener('keydown', onKey);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { renderGreeting(); renderMonthCard(); renderDateChip(); }
+  });
+  store.subscribe(onStoreChange);
+
+  renderGreeting();
+  renderAmount(false);
+  renderDateChip();
+  renderMonthCard();
+  renderQuick();
+  registerSW();
+}
+
+init();
