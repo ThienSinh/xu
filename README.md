@@ -2,6 +2,12 @@
 
 Ứng dụng quản lý chi tiêu cá nhân dạng PWA, tối ưu cho việc ghi nhanh trong vài giây cùng thống kê trực quan. Chạy bằng HTML/CSS/JS thuần, không cần cài đặt thư viện hay build.
 
+## Bản online (HTTPS, hỗ trợ offline)
+
+Mở trực tiếp trên desktop hoặc iPhone (Safari → **Chia sẻ** → **Thêm vào MH chính**):
+
+- **Live URL:** https://thiensinh.github.io/xu/
+
 ## Chạy trên máy tính (Desktop)
 
 Mở PowerShell trong thư mục dự án và chạy:
