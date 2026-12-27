@@ -1,0 +1,150 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Personal expense tracker "Xu" (Google Sign-In + Firestore Standard).
+    // No PII (email, displayName, photoURL) is stored in Firestore; it lives
+    // solely in Firebase Auth. All ownership is bound to the {userId} path
+    // segment, which cannot be modified on update.
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Access: Owner-only (read, create, update, delete)
+    // Fields (strict schema - required & ONLY allowed):
+    //   - budget: number (required, >= 0 && <= 1000000000000) - monthly budget in VND (0 = unset)
+    //   - updatedAt: number (required, > 0 && <= 8640000000000000) - client epoch-ms timestamp
+    //
+    // Subcollection: users/{userId}/entries
+    // Document ID: {entryId} (client-generated entry ID)
+    // Access: Owner-only (read, create, update, delete)
+    // Note: Parent users/{userId} doc is NOT required to exist so offline-first
+    //       clients can create entries before the profile doc is initialized.
+    // Fields (strict schema - required & ONLY allowed):
+    //   - amount: number (required, > 0 && <= 99999999999) - expense amount in VND
+    //   - cat: string (required, enum: food|coffee|move|shop|bill|fun|health|other) - category ID
+    //   - note: string (required, length 0..60) - short note (empty string allowed)
+    //   - ts: number (required, > 0 && <= 8640000000000000) - expense timestamp in epoch-ms
+    //   - updatedAt: number (required, > 0 && <= 8640000000000000) - client epoch-ms timestamp
+    //
+    // Client Access Patterns:
+    //   - users/{uid}: getDoc, onSnapshot, setDoc
+    //   - users/{uid}/entries: getDocs, onSnapshot, setDoc, deleteDoc,
+    //     chunked writeBatch (max 400 ops)
+    //   - No composite where()/orderBy() queries; reads are authorized directly
+    //     by the owner-scoped path.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path-scoped resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify optional 'uid' field matches caller on create (unused in current
+    // strict schemas because ownership is enforced via path {userId})
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Verify optional 'uid' field cannot be modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate that data contains all required keys
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that data contains only the allowed keys (strict schema)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate a positive finite JS epoch-millisecond timestamp.
+    // Comparisons reject NaN and +/-Infinity; 8.64e15 is the JS Date max value.
+    // Client epoch-ms is used instead of Firestore Timestamp to support
+    // offline-first sync and user-backdated expense entries.
+    function isValidEpochMs(val) {
+      return val is number && val > 0 && val <= 8640000000000000;
+    }
+
+    // ===============================================================
+    // Domain Validators (used in BOTH create and update)
+    // ===============================================================
+
+    // Validate user profile document schema and value constraints
+    function isValidProfile(data) {
+      let allowedFields = ['budget', 'updatedAt'];
+      return data is map &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        data.budget is number &&
+        data.budget >= 0 &&
+        data.budget <= 1000000000000 &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    // Validate expense entry document schema and value constraints
+    function isValidEntry(data) {
+      let allowedFields = ['amount', 'cat', 'note', 'ts', 'updatedAt'];
+      let validCategories = [
+        'food', 'coffee', 'move', 'shop', 'bill', 'fun', 'health', 'other'
+      ];
+      return data is map &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, allowedFields) &&
+        data.amount is number &&
+        data.amount > 0 &&
+        data.amount <= 99999999999 &&
+        data.cat is string &&
+        data.cat in validCategories &&
+        data.note is string &&
+        data.note.size() <= 60 &&
+        isValidEpochMs(data.ts) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    // Default deny everything outside explicitly matched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // User profile (no PII; strict owner-only access)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidProfile(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // User expense entries (parent profile doc NOT required to exist for
+      // offline-first writes; strict owner-only access)
+      match /entries/{entryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidEntry(request.resource.data);
+        allow update: if isOwner(userId) && isValidEntry(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+    }
+  }
+}

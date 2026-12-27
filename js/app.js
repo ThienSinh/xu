@@ -6,6 +6,7 @@ import {
   fromDateInputValue, toDateTimeInputValue, sumRange, escapeHTML, norm, haptic, animateNumber,
 } from './utils.js';
 import { bars, donut, heatmap } from './charts.js';
+import * as sync from './sync.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -16,6 +17,8 @@ const catVars = c => `--c1:${c.color};--c2:${c.color2}`;
 
 const ICONS = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><path d="M17 9l-6 6M11 9l6 6"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>',
+  google: '<svg viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>',
 };
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '000', '0', 'back'];
 const TABS = ['add', 'stats', 'history'];
@@ -579,17 +582,108 @@ async function doExport() {
   toast('📦 Đã xuất file sao lưu');
 }
 
+const SYNC_LABELS = {
+  signed_out: 'Chưa đăng nhập',
+  syncing: 'Đang đồng bộ…',
+  synced: 'Đã đồng bộ',
+  offline: 'Ngoại tuyến',
+  error: 'Lỗi đồng bộ',
+};
+
+function renderSyncButton() {
+  const btn = $('#btnSync');
+  if (!btn) return;
+  const st = sync.getSyncState();
+  if (!st.user) {
+    btn.innerHTML = ICONS.cloud;
+    btn.setAttribute('aria-label', 'Đăng nhập đồng bộ');
+    return;
+  }
+  const initial = escapeHTML((st.user.name || st.user.email || 'U').trim().charAt(0).toUpperCase());
+  const avatar = st.user.photo
+    ? `<img class="avatar" src="${escapeHTML(st.user.photo)}" alt="" referrerpolicy="no-referrer">`
+    : `<span class="avatar-fb">${initial}</span>`;
+  btn.innerHTML = `${avatar}<span class="sync-dot ${st.status}"></span>`;
+  btn.setAttribute('aria-label', `Tài khoản · ${SYNC_LABELS[st.status] || ''}`);
+}
+
+function renderSyncCard(container = $('#syncCard')) {
+  if (!container) return;
+  const st = sync.getSyncState();
+  if (!st.configured) {
+    container.innerHTML = `<div class="sync-card-title"><span>Đồng bộ đa thiết bị</span><span class="sync-badge">Chưa cấu hình</span></div><div class="sync-desc">Chưa có cấu hình Firebase.</div>`;
+    return;
+  }
+  if (!st.user) {
+    container.innerHTML = `
+      <div class="sync-card-title"><span>Đồng bộ đa thiết bị</span><span class="sync-badge">Cục bộ</span></div>
+      <div class="sync-desc">Đăng nhập Google để tự động đồng bộ chi tiêu giữa iPhone và máy tính theo thời gian thực (vẫn dùng tốt khi ngoại tuyến).</div>
+      <button class="btn-google" id="stSignIn">${ICONS.google}<span>Đăng nhập bằng Google</span></button>
+    `;
+    const btn = $('#stSignIn', container);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      $('span', btn).textContent = 'Đang mở đăng nhập…';
+      try {
+        await sync.signInGoogle();
+        toast('☁️ Đã đăng nhập & bật đồng bộ');
+      } catch (err) {
+        toast('⚠️ ' + escapeHTML(err?.message || 'Đăng nhập thất bại'));
+        btn.disabled = false;
+        $('span', btn).textContent = 'Đăng nhập bằng Google';
+      }
+    };
+    return;
+  }
+  const initial = escapeHTML((st.user.name || st.user.email || 'U').trim().charAt(0).toUpperCase());
+  const avatar = st.user.photo
+    ? `<img class="sync-avatar" src="${escapeHTML(st.user.photo)}" alt="" referrerpolicy="no-referrer">`
+    : `<div class="sync-avatar">${initial}</div>`;
+  const badgeText = SYNC_LABELS[st.status] || 'Đã kết nối';
+  container.innerHTML = `
+    <div class="sync-card-title"><span>Đồng bộ đa thiết bị</span><span class="sync-badge ${st.status}">${badgeText}</span></div>
+    <div class="sync-user">
+      ${avatar}
+      <div class="sync-meta">
+        <div class="sync-name">${escapeHTML(st.user.name)}</div>
+        <div class="sync-email">${escapeHTML(st.user.email)}</div>
+      </div>
+      <button class="set-btn" id="stSignOut">Đăng xuất</button>
+    </div>
+    ${st.error ? `<div class="sync-err">${escapeHTML(st.error)}</div>` : ''}
+  `;
+  $('#stSignOut', container).onclick = async () => {
+    try {
+      await sync.signOutGoogle();
+      toast('👋 Đã đăng xuất (dữ liệu vẫn giữ trên máy)');
+    } catch (err) {
+      toast('⚠️ ' + escapeHTML(err?.message || 'Không đăng xuất được'));
+    }
+  };
+}
+
+function updateSettingsFooter() {
+  const foot = $('#stFoot');
+  if (!foot) return;
+  const count = store.getEntries().length;
+  const synced = Boolean(sync.getSyncState().user);
+  foot.textContent = `Xu v1.2 · ${count} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
+}
+
 function openSettings() {
   const s = store.getState();
+  const synced = Boolean(sync.getSyncState().user);
   openSheet(`
     <h3>Cài đặt</h3>
+    <div class="sync-card" id="syncCard"></div>
     <div class="field"><label>Ngân sách mỗi tháng (₫)</label><input class="input num" id="stBudget" inputmode="numeric" placeholder="VD: 8.000.000" value="${s.budget ? fmtDigits(s.budget) : ''}"></div>
     <div class="set-row"><div><div class="sl">Sao lưu dữ liệu</div><div class="ss">Xuất file JSON để cất giữ</div></div><button class="set-btn" id="stExport">Xuất</button></div>
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập lại từ file JSON đã xuất</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
     <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">Thêm 60 ngày chi tiêu giả để xem thử</div></div><button class="set-btn" id="stDemo">Tạo</button></div>
     <div class="set-row"><div><div class="sl">Xoá toàn bộ</div><div class="ss">Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
-    <div class="foot">Xu v1.0 · ${s.entries.length} khoản · dữ liệu chỉ lưu trên thiết bị này</div>
+    <div class="foot" id="stFoot">Xu v1.2 · ${s.entries.length} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
   `, body => {
+    renderSyncCard($('#syncCard', body));
     const b = $('#stBudget', body);
     b.addEventListener('input', () => { const n = parseDigits(b.value); b.value = n ? fmtDigits(n) : ''; store.setBudget(n); });
     $('#stExport', body).onclick = doExport;
@@ -709,6 +803,7 @@ function init() {
   $$('#periodSeg button').forEach(b => b.addEventListener('click', () => setPeriod(b.dataset.p)));
   $('#prevPeriod').addEventListener('click', () => shiftPeriod(-1));
   $('#nextPeriod').addEventListener('click', () => shiftPeriod(1));
+  $('#btnSync').addEventListener('click', openSettings);
   $('#btnSettings').addEventListener('click', openSettings);
   $('#backdrop').addEventListener('click', closeSheet);
 
@@ -729,12 +824,21 @@ function init() {
     if (!document.hidden) { renderGreeting(); renderMonthCard(); renderDateChip(); }
   });
   store.subscribe(onStoreChange);
+  sync.subscribeSync(() => {
+    renderSyncButton();
+    if ($('#sheet').classList.contains('open')) {
+      renderSyncCard();
+      updateSettingsFooter();
+    }
+  });
 
   renderGreeting();
   renderAmount(false);
   renderDateChip();
   renderMonthCard();
   renderQuick();
+  renderSyncButton();
+  sync.initSync();
   registerSW();
 }
 

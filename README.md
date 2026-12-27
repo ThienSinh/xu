@@ -26,6 +26,10 @@ Sau đó mở trình duyệt tại: http://localhost:5173
 2. Mở Safari trên iPhone và truy cập `http://<IP-máy-tính>:5173` (nếu Windows Firewall hỏi, cho phép Python trên mạng Private).
 3. Bấm nút **Chia sẻ** (biểu tượng mũi tên hướng lên) → chọn **Thêm vào MH chính** để có icon app và chạy toàn màn hình.
 
+## Đồng bộ đa thiết bị (Firebase)
+
+Mở icon đám mây ở góc trên bên phải (hoặc **Cài đặt**) → **Đăng nhập bằng Google** để tự động đồng bộ chi tiêu giữa iPhone và máy tính qua Cloud Firestore (`xu-chi-tieu-ts`, khu vực `asia-southeast1`). Hỗ trợ hoạt động ngoại tuyến (IndexedDB cache) và tự động đồng bộ lại khi có mạng.
+
 ## Dữ liệu & sao lưu
 
 - Dữ liệu chi tiêu được lưu cục bộ trên từng thiết bị và theo từng địa chỉ (origin).
