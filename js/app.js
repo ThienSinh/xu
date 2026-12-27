@@ -36,24 +36,21 @@ function retrigger(el, cls) {
 
 /* =================== ENTRY (Ghi) =================== */
 function effectiveAmount() {
-  const n = parseDigits(ui.raw);
-  if (!n) return 0;
-  return store.getSettings().quickK && n < 1000 ? n * 1000 : n;
+  return parseDigits(ui.raw);
 }
 
 function renderAmount(bump = true) {
   const el = $('#amount');
   const n = parseDigits(ui.raw);
-  const ghost = n && store.getSettings().quickK && n < 1000 ? '.000' : '';
   const main = n ? fmtDigits(n) : '0';
   $('#amtMain').textContent = main;
-  $('#amtGhost').textContent = ghost;
-  const len = main.length + ghost.length;
+  const len = main.length;
   el.classList.toggle('empty', !n);
   el.classList.toggle('long', len > 9 && len <= 12);
   el.classList.toggle('xlong', len > 12);
   $('#catGrid').classList.toggle('ready', n > 0);
-  $('#amtHint').textContent = n ? 'Chạm một danh mục để lưu ngay ✨' : 'Nhập số tiền → chạm danh mục để lưu';
+  $('#quickRow').classList.toggle('adding', n > 0);
+  $('#amtHint').textContent = n ? 'Chạm một danh mục để lưu ngay ✨' : 'Nhập số tiền hoặc chạm gợi ý → chọn danh mục';
   if (bump) retrigger(el, 'bump');
 }
 
@@ -224,20 +221,9 @@ function renderMonthCard() {
   }
 }
 
+const QUICK_AMOUNTS = [5000, 10000, 20000, 50000, 100000, 200000, 500000];
 function renderQuick() {
-  const since = Date.now() - 90 * DAY;
-  const counts = new Map();
-  for (const e of store.getEntries()) {
-    if (e.ts < since) break;
-    if (e.amount >= 1000) counts.set(e.amount, (counts.get(e.amount) || 0) + 1);
-  }
-  const top = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, 6).map(x => x[0]);
-  for (const d of [20000, 30000, 50000, 100000, 200000, 500000]) {
-    if (top.length >= 6) break;
-    if (!top.includes(d)) top.push(d);
-  }
-  top.sort((a, b) => a - b);
-  $('#quickRow').innerHTML = top.map(v => `<button class="quick num" data-v="${v}">${fmtShort(v)}</button>`).join('');
+  $('#quickRow').innerHTML = QUICK_AMOUNTS.map(v => `<button class="quick num" data-v="${v}"><span class="plus">+</span>${fmtShort(v)}</button>`).join('');
 }
 
 /* =================== STATS =================== */
@@ -598,7 +584,6 @@ function openSettings() {
   openSheet(`
     <h3>Cài đặt</h3>
     <div class="field"><label>Ngân sách mỗi tháng (₫)</label><input class="input num" id="stBudget" inputmode="numeric" placeholder="VD: 8.000.000" value="${s.budget ? fmtDigits(s.budget) : ''}"></div>
-    <div class="set-row"><div><div class="sl">Nhập nhanh ×1.000</div><div class="ss">Gõ 35 = 35.000₫ (khi số nhỏ hơn 1.000)</div></div><label class="switch"><input type="checkbox" id="stQuick" ${s.settings.quickK ? 'checked' : ''}><span></span></label></div>
     <div class="set-row"><div><div class="sl">Sao lưu dữ liệu</div><div class="ss">Xuất file JSON để cất giữ</div></div><button class="set-btn" id="stExport">Xuất</button></div>
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập lại từ file JSON đã xuất</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
     <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">Thêm 60 ngày chi tiêu giả để xem thử</div></div><button class="set-btn" id="stDemo">Tạo</button></div>
@@ -607,7 +592,6 @@ function openSettings() {
   `, body => {
     const b = $('#stBudget', body);
     b.addEventListener('input', () => { const n = parseDigits(b.value); b.value = n ? fmtDigits(n) : ''; store.setBudget(n); });
-    $('#stQuick', body).addEventListener('change', ev => { store.setSetting('quickK', ev.target.checked); renderAmount(false); });
     $('#stExport', body).onclick = doExport;
     const file = $('#stFile', body);
     $('#stImport', body).onclick = () => file.click();
@@ -690,7 +674,6 @@ function onKey(e) {
 
 function onStoreChange() {
   renderMonthCard();
-  renderQuick();
   if (ui.tab === 'stats') renderStats();
   if (ui.tab === 'history') renderHistory();
 }
@@ -711,8 +694,10 @@ function init() {
   $('#quickRow').addEventListener('click', e => {
     const b = e.target.closest('.quick');
     if (!b) return;
-    ui.raw = b.dataset.v;
+    const sum = Math.min(parseDigits(ui.raw) + Number(b.dataset.v), 99999999999);
+    ui.raw = String(sum);
     renderAmount();
+    retrigger(b, 'hit');
     haptic();
   });
   const dateInput = $('#dateInput');

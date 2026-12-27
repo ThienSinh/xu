@@ -31,7 +31,7 @@ button:focus:not(:focus-visible){outline:none}
 #app{position:relative;z-index:1;height:100vh;height:100dvh;max-width:480px;margin:0 auto;display:flex;flex-direction:column;padding-top:var(--sat)}
 @media (min-width:700px){
   body{display:grid;place-items:center}
-  #app{width:430px;height:min(932px,calc(100dvh - 40px));border-radius:44px;border:1px solid rgba(255,255,255,.1);background:rgba(10,10,18,.55);box-shadow:0 40px 120px rgba(0,0,0,.6);overflow:hidden;padding-top:14px}
+  #app{width:430px;height:min(932px,calc(100dvh - 24px));border-radius:44px;border:1px solid rgba(255,255,255,.1);background:rgba(10,10,18,.55);box-shadow:0 40px 120px rgba(0,0,0,.6);overflow:hidden;padding-top:14px}
   .sheet{max-width:430px!important}
 }
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:8px 20px 6px;flex:none}
@@ -68,12 +68,11 @@ button:focus:not(:focus-visible){outline:none}
 .ring-text{position:absolute;inset:0;display:grid;place-items:center;font-size:12px;font-weight:700}
 
 /* ---------- amount ---------- */
-.amount-area{flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-height:100px}
+.amount-area{flex:1 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding-bottom:6px}
 .amount{font-size:52px;font-weight:800;letter-spacing:-.03em;line-height:1.05;display:flex;align-items:baseline;max-width:100%;white-space:nowrap}
 .amount.long{font-size:40px}
 .amount.xlong{font-size:32px}
 .amount.empty #amtMain{color:var(--dim)}
-.amt-ghost{color:var(--dim)}
 .amt-cur{font-size:.5em;margin-left:4px;color:var(--muted);font-weight:700}
 .bump{animation:bump .18s var(--ease)}
 @keyframes bump{50%{transform:scale(1.05)}}
@@ -82,7 +81,7 @@ button:focus:not(:focus-visible){outline:none}
 .fly{animation:fly .5s var(--ease)}
 @keyframes fly{0%{transform:none;opacity:1}58%{transform:translateY(-40px) scale(.8);opacity:0}60%{transform:translateY(16px) scale(.9);opacity:0}100%{transform:none;opacity:1}}
 .amount-hint{font-size:12.5px;color:var(--muted);min-height:16px;text-align:center}
-.meta-row{display:flex;gap:8px;width:100%;justify-content:center}
+.meta-row{display:flex;gap:8px;width:100%;justify-content:center;margin-top:2px}
 .chip{position:relative;display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 12px;border-radius:999px;background:var(--card);border:1px solid var(--card-b);font-size:13px;color:var(--text);white-space:nowrap;transition:all .25s}
 .date-chip input{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;-webkit-appearance:none;appearance:none}
 .date-chip.active{background:rgba(255,181,71,.15);border-color:rgba(255,181,71,.4);color:var(--a3)}
@@ -94,6 +93,8 @@ button:focus:not(:focus-visible){outline:none}
 .quick-row::-webkit-scrollbar{display:none}
 .quick{flex:none;height:32px;padding:0 14px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid var(--card-b);font-size:13px;font-weight:600;transition:transform .15s,background .2s}
 .quick:active{transform:scale(.92);background:rgba(124,92,255,.3)}
+.quick .plus{display:none;margin-right:1px;color:var(--a3)}
+.quick-row.adding .quick .plus{display:inline}
 
 /* ---------- categories ---------- */
 .cat-grid,.cat-pick{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;flex:none}
@@ -258,5 +259,23 @@ button:focus:not(:focus-visible){outline:none}
 .particle{position:absolute;left:0;top:0;will-change:transform,opacity;font-size:18px;line-height:1}
 .dotp{width:8px;height:8px;border-radius:50%}
 .float-amt{font-size:22px;font-weight:800;color:#fff;text-shadow:0 4px 20px rgba(255,92,170,.9);white-space:nowrap}
+
+/* ---------- compact (laptop frame, iPhone Safari with toolbars) ---------- */
+@media (max-height:880px){
+  .topbar{padding:4px 20px}
+  #view-add{gap:8px}
+  .month-card{padding:12px 14px}
+  .mc-total{font-size:24px}
+  .ring{width:48px;height:48px}
+  .mc-sub{margin-top:4px}
+  .amount{font-size:44px}
+  .amount.long{font-size:34px}
+  .amount.xlong{font-size:28px}
+  .amount-hint{display:none}
+  .amount-area{gap:6px;padding-bottom:4px}
+  .cat{padding:6px 4px 5px}
+  .cat .ic{width:34px;height:34px;font-size:18px;border-radius:12px}
+  .key{height:44px}
+}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
