@@ -1,6 +1,5 @@
 export const CATEGORIES = [
   { id: 'food',   name: 'Ăn uống',   emoji: '🍜', color: '#FF7A59', color2: '#FF3D77' },
-  { id: 'coffee', name: 'Cà phê',    emoji: '☕', color: '#D4A373', color2: '#8B5E3C' },
   { id: 'move',   name: 'Di chuyển', emoji: '🛵', color: '#3DD5F3', color2: '#3B82F6' },
   { id: 'shop',   name: 'Mua sắm',   emoji: '🛍️', color: '#F472B6', color2: '#A855F7' },
   { id: 'bill',   name: 'Hóa đơn',   emoji: '💡', color: '#FACC15', color2: '#F97316' },
@@ -134,7 +133,6 @@ export function seedDemo(days = 60) {
   const stamp = Date.now();
   const plan = [
     ['food', 2, 25000, 70000, ['Phở', 'Cơm tấm', 'Bún bò', 'Bánh mì', 'Cơm văn phòng']],
-    ['coffee', 1, 25000, 60000, ['Highlands', 'Cà phê sữa đá', 'Trà sữa']],
     ['move', 0.7, 15000, 60000, ['Grab', 'Xăng', 'Gửi xe']],
     ['shop', 0.12, 100000, 800000, ['Shopee', 'Quần áo', 'Đồ gia dụng']],
     ['fun', 0.2, 80000, 300000, ['Xem phim', 'Game', 'Karaoke']],

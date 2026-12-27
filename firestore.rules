@@ -26,7 +26,7 @@ service cloud.firestore {
     //       clients can create entries before the profile doc is initialized.
     // Fields (strict schema - required & ONLY allowed):
     //   - amount: number (required, > 0 && <= 99999999999) - expense amount in VND
-    //   - cat: string (required, enum: food|coffee|move|shop|bill|fun|health|other) - category ID
+    //   - cat: string (required, enum: food|move|shop|bill|fun|health|other) - category ID
     //   - note: string (required, length 0..60) - short note (empty string allowed)
     //   - ts: number (required, > 0 && <= 8640000000000000) - expense timestamp in epoch-ms
     //   - updatedAt: number (required, > 0 && <= 8640000000000000) - client epoch-ms timestamp
@@ -105,7 +105,7 @@ service cloud.firestore {
     function isValidEntry(data) {
       let allowedFields = ['amount', 'cat', 'note', 'ts', 'updatedAt'];
       let validCategories = [
-        'food', 'coffee', 'move', 'shop', 'bill', 'fun', 'health', 'other'
+        'food', 'move', 'shop', 'bill', 'fun', 'health', 'other'
       ];
       return data is map &&
         hasOnlyAllowedFields(data, allowedFields) &&
