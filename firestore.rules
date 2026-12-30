@@ -4,39 +4,55 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ===============================================================
-    // Assumed Data Model
+    // Assumed Data Model — Xu Schema v2.0
     // ===============================================================
     //
-    // Personal expense tracker "Xu" (Google Sign-In + Firestore Standard).
+    // Personal income/expense & multi-wallet tracker "Xu".
     // No PII (email, displayName, photoURL) is stored in Firestore; it lives
-    // solely in Firebase Auth. All ownership is bound to the {userId} path
-    // segment, which cannot be modified on update.
+    // solely in Firebase Auth. All ownership is scoped by the {userId} path.
+    // Legacy collection users/{userId}/entries/{entryId} is DENIED by default.
     //
     // Collection: users
     // Document ID: {userId} (Firebase Auth UID)
     // Access: Owner-only (read, create, update, delete)
     // Fields (strict schema - required & ONLY allowed):
-    //   - budget: number (required, >= 0 && <= 1000000000000) - monthly budget in VND (0 = unset)
-    //   - updatedAt: number (required, > 0 && <= 8640000000000000) - client epoch-ms timestamp
+    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
+    //   - minClientSchema: int (>= 2) - runtime version fence
+    //   - budget: number (0..1000000000000) - monthly expense budget in VND
+    //   - defaultWalletId: string (1..40 chars)
+    //   - updatedAt: number (1..8640000000000000) - monotonic Lamport epoch-ms
     //
-    // Subcollection: users/{userId}/entries
-    // Document ID: {entryId} (client-generated entry ID)
+    // Subcollection: users/{userId}/wallets
+    // Document ID: {walletId} (client-generated ID, e.g. 'cash' or UUID)
     // Access: Owner-only (read, create, update, delete)
-    // Note: Parent users/{userId} doc is NOT required to exist so offline-first
-    //       clients can create entries before the profile doc is initialized.
+    // Note: Parent users/{userId} doc is NOT required to exist (offline-first).
     // Fields (strict schema - required & ONLY allowed):
-    //   - amount: number (required, > 0 && <= 99999999999) - expense amount in VND
-    //   - cat: string (required, enum: food|move|shop|bill|fun|health|other) - category ID
-    //   - note: string (required, length 0..60) - short note (empty string allowed)
-    //   - ts: number (required, > 0 && <= 8640000000000000) - expense timestamp in epoch-ms
-    //   - updatedAt: number (required, > 0 && <= 8640000000000000) - client epoch-ms timestamp
+    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
+    //   - name: string (1..40 chars)
+    //   - icon: string (enum: cash|bank|card|ewallet|piggy|vault|wallet)
+    //   - color: string (^#[0-9A-Fa-f]{6}$)
+    //   - initialBalance: int (-1000000000000..1000000000000)
+    //   - archived: bool
+    //   - order: number (0..1000)
+    //   - createdAt: number (1..8640000000000000, immutable on update)
+    //   - updatedAt: number (1..8640000000000000, monotonic on update)
     //
-    // Client Access Patterns:
-    //   - users/{uid}: getDoc, onSnapshot, setDoc
-    //   - users/{uid}/entries: getDocs, onSnapshot, setDoc, deleteDoc,
-    //     chunked writeBatch (max 400 ops)
-    //   - No composite where()/orderBy() queries; reads are authorized directly
-    //     by the owner-scoped path.
+    // Subcollection: users/{userId}/transactions
+    // Document ID: {txId} (client-generated UUID)
+    // Access: Owner-only (read, create, update, delete)
+    // Note: Parent users/{userId} and wallet doc are NOT required to exist
+    //       so offline-first writes succeed without cross-doc race failures.
+    // Fields (strict schema - required & ONLY allowed):
+    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
+    //   - type: string (enum: expense|income|transfer)
+    //   - amount: int (1..99999999999)
+    //   - walletId: string (1..40 chars)
+    //   - toWalletId: null (expense/income) | string 1..40 != walletId (transfer)
+    //   - cat: string (matched to type: 7 expense / 6 income / 'transfer')
+    //   - note: string (0..60 chars)
+    //   - ts: number (1..8640000000000000)
+    //   - createdAt: number (1..8640000000000000, immutable on update)
+    //   - updatedAt: number (1..8640000000000000, monotonic on update)
     //
     // ===============================================================
 
@@ -44,80 +60,152 @@ service cloud.firestore {
     // Helper Functions
     // ===============================================================
 
-    // Check if the request is from an authenticated user
     function isAuthenticated() {
       return request.auth != null;
     }
 
-    // Check if the authenticated user owns the path-scoped resource
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Verify optional 'uid' field matches caller on create (unused in current
-    // strict schemas because ownership is enforced via path {userId})
-    function uidUnchanged() {
-      return !('uid' in request.resource.data) ||
-        request.resource.data.uid == request.auth.uid;
+    function hasExactFields(data, fields) {
+      return data is map &&
+        data.keys().hasAll(fields) &&
+        data.keys().hasOnly(fields);
     }
 
-    // Verify optional 'uid' field cannot be modified on update
-    function uidNotModified() {
-      return !('uid' in request.resource.data) ||
-        request.resource.data.uid == resource.data.uid;
-    }
-
-    // Validate that data contains all required keys
-    function hasRequiredFields(data, fields) {
-      return data.keys().hasAll(fields);
-    }
-
-    // Validate that data contains only the allowed keys (strict schema)
-    function hasOnlyAllowedFields(data, fields) {
-      return data.keys().hasOnly(fields);
-    }
-
-    // Validate a positive finite JS epoch-millisecond timestamp.
-    // Comparisons reject NaN and +/-Infinity; 8.64e15 is the JS Date max value.
-    // Client epoch-ms is used instead of Firestore Timestamp to support
-    // offline-first sync and user-backdated expense entries.
     function isValidEpochMs(val) {
       return val is number && val > 0 && val <= 8640000000000000;
     }
 
+    function isValidId(val) {
+      return val is string && val.size() >= 1 && val.size() <= 40;
+    }
+
+    function isNonDowngrading() {
+      return !('schemaVersion' in resource.data) ||
+        request.resource.data.schemaVersion >= resource.data.schemaVersion;
+    }
+
+    function isMonotonicUpdate() {
+      return request.resource.data.updatedAt >= resource.data.updatedAt;
+    }
+
+    function isCreatedAtUnchanged() {
+      return request.resource.data.createdAt == resource.data.createdAt;
+    }
+
     // ===============================================================
-    // Domain Validators (used in BOTH create and update)
+    // Domain Validators (invoked on BOTH create and update)
     // ===============================================================
 
-    // Validate user profile document schema and value constraints
     function isValidProfile(data) {
-      let allowedFields = ['budget', 'updatedAt'];
-      return data is map &&
-        hasOnlyAllowedFields(data, allowedFields) &&
-        hasRequiredFields(data, allowedFields) &&
+      let fields = [
+        'schemaVersion',
+        'minClientSchema',
+        'budget',
+        'defaultWalletId',
+        'updatedAt'
+      ];
+      return hasExactFields(data, fields) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 2 &&
+        data.minClientSchema is int &&
+        data.minClientSchema >= 2 &&
         data.budget is number &&
         data.budget >= 0 &&
         data.budget <= 1000000000000 &&
+        isValidId(data.defaultWalletId) &&
         isValidEpochMs(data.updatedAt);
     }
 
-    // Validate expense entry document schema and value constraints
-    function isValidEntry(data) {
-      let allowedFields = ['amount', 'cat', 'note', 'ts', 'updatedAt'];
-      let validCategories = [
+    function isValidWallet(data) {
+      let fields = [
+        'schemaVersion',
+        'name',
+        'icon',
+        'color',
+        'initialBalance',
+        'archived',
+        'order',
+        'createdAt',
+        'updatedAt'
+      ];
+      let validIcons = [
+        'cash', 'bank', 'card', 'ewallet', 'piggy', 'vault', 'wallet'
+      ];
+      return hasExactFields(data, fields) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 2 &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 40 &&
+        data.icon is string &&
+        data.icon in validIcons &&
+        data.color is string &&
+        data.color.matches('^#[0-9A-Fa-f]{6}$') &&
+        data.initialBalance is int &&
+        data.initialBalance >= -1000000000000 &&
+        data.initialBalance <= 1000000000000 &&
+        data.archived is bool &&
+        data.order is number &&
+        data.order >= 0 &&
+        data.order <= 1000 &&
+        isValidEpochMs(data.createdAt) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidTxCategoryAndTarget(data) {
+      let expenseCats = [
         'food', 'move', 'shop', 'bill', 'fun', 'health', 'other'
       ];
-      return data is map &&
-        hasOnlyAllowedFields(data, allowedFields) &&
-        hasRequiredFields(data, allowedFields) &&
-        data.amount is number &&
+      let incomeCats = [
+        'salary', 'bonus', 'invest', 'side', 'gift', 'income_other'
+      ];
+      return (
+        (data.type == 'expense' &&
+          data.toWalletId == null &&
+          data.cat is string &&
+          data.cat in expenseCats) ||
+        (data.type == 'income' &&
+          data.toWalletId == null &&
+          data.cat is string &&
+          data.cat in incomeCats) ||
+        (data.type == 'transfer' &&
+          isValidId(data.toWalletId) &&
+          data.toWalletId != data.walletId &&
+          data.cat is string &&
+          data.cat == 'transfer')
+      );
+    }
+
+    function isValidTransaction(data) {
+      let fields = [
+        'schemaVersion',
+        'type',
+        'amount',
+        'walletId',
+        'toWalletId',
+        'cat',
+        'note',
+        'ts',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasExactFields(data, fields) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 2 &&
+        data.type is string &&
+        data.type in ['expense', 'income', 'transfer'] &&
+        data.amount is int &&
         data.amount > 0 &&
         data.amount <= 99999999999 &&
-        data.cat is string &&
-        data.cat in validCategories &&
+        isValidId(data.walletId) &&
+        isValidTxCategoryAndTarget(data) &&
         data.note is string &&
         data.note.size() <= 60 &&
         isValidEpochMs(data.ts) &&
+        isValidEpochMs(data.createdAt) &&
         isValidEpochMs(data.updatedAt);
     }
 
@@ -125,24 +213,42 @@ service cloud.firestore {
     // Rules
     // ===============================================================
 
-    // Default deny everything outside explicitly matched paths
+    // Default deny everything (including legacy users/{userId}/entries/{entryId})
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // User profile (no PII; strict owner-only access)
+    // User profile & version fence (no PII; strict owner-only access)
     match /users/{userId} {
       allow read: if isOwner(userId);
       allow create: if isOwner(userId) && isValidProfile(request.resource.data);
-      allow update: if isOwner(userId) && isValidProfile(request.resource.data);
+      allow update: if isOwner(userId) &&
+        isValidProfile(request.resource.data) &&
+        isNonDowngrading() &&
+        isMonotonicUpdate();
       allow delete: if isOwner(userId);
 
-      // User expense entries (parent profile doc NOT required to exist for
-      // offline-first writes; strict owner-only access)
-      match /entries/{entryId} {
+      // User wallets (parent profile doc NOT required for offline-first writes)
+      match /wallets/{walletId} {
         allow read: if isOwner(userId);
-        allow create: if isOwner(userId) && isValidEntry(request.resource.data);
-        allow update: if isOwner(userId) && isValidEntry(request.resource.data);
+        allow create: if isOwner(userId) && isValidWallet(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidWallet(request.resource.data) &&
+          isCreatedAtUnchanged() &&
+          isNonDowngrading() &&
+          isMonotonicUpdate();
+        allow delete: if isOwner(userId);
+      }
+
+      // User transactions ledger (expense / income / transfer)
+      match /transactions/{txId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidTransaction(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidTransaction(request.resource.data) &&
+          isCreatedAtUnchanged() &&
+          isNonDowngrading() &&
+          isMonotonicUpdate();
         allow delete: if isOwner(userId);
       }
     }

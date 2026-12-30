@@ -7,6 +7,7 @@ import {
 } from './utils.js';
 import { bars, donut, heatmap } from './charts.js';
 import * as sync from './sync.js';
+import { isDuplicateSubmission } from './domain/ledger.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -30,6 +31,8 @@ const ui = { raw: '', dateTs: null, tab: 'add', period: 'month', anchor: new Dat
 let lastSwipeAt = 0;
 let suppressBackClick = false;
 let toastTimer = null;
+let lastCommit = null;
+let conflictPromptOpen = false;
 
 function retrigger(el, cls) {
   el.classList.remove('bump', 'shake', 'fly', 'hit');
@@ -116,9 +119,16 @@ function commit(catId, btn) {
     toast('Nhập số tiền trước nhé 👆');
     return;
   }
+  const note = $('#noteInput').value.trim();
+  const walletId = store.getState().defaultWalletId || 'cash';
+  const candidate = { type: 'expense', amount, cat: catId, walletId, toWalletId: null, note, submittedAt: Date.now() };
+  if (isDuplicateSubmission(lastCommit, candidate, 350)) {
+    return;
+  }
   const ts = ui.dateTs ? withCurrentTime(ui.dateTs) : Date.now();
-  const entry = store.addEntry({ amount, cat: catId, note: $('#noteInput').value, ts });
+  const entry = store.addEntry({ amount, cat: catId, note, ts, walletId });
   if (!entry) return;
+  lastCommit = candidate;
   const c = catById(catId);
   burst(btn, c, amount);
   retrigger(btn, 'hit');
@@ -653,13 +663,117 @@ function renderSyncCard(container = $('#syncCard')) {
     ${st.error ? `<div class="sync-err">${escapeHTML(st.error)}</div>` : ''}
   `;
   $('#stSignOut', container).onclick = async () => {
+    if (sync.hasUnsyncedWrites()) {
+      const cur = sync.getSyncState();
+      const countTxt = cur.unsyncedCount > 1 ? `${cur.unsyncedCount} khoản` : 'khoản';
+      openSheet(`
+        <h3>Chưa đồng bộ xong</h3>
+        <p class="sync-desc">Vẫn còn <b>${countTxt}</b> ngoại tuyến chưa đồng bộ lên đám mây. Bạn nên ở lại chờ mạng để đảm bảo dữ liệu lên máy chủ ngay, hoặc sao lưu JSON rồi đăng xuất an toàn.</p>
+        <div class="btn-row">
+          <button class="btn" id="soBackupExit">Sao lưu JSON &amp; Đăng xuất an toàn</button>
+          <button class="btn primary" id="soStay">Ở lại chờ đồng bộ</button>
+        </div>
+      `, sheetBody => {
+        $('#soStay', sheetBody).onclick = () => closeSheet();
+        $('#soBackupExit', sheetBody).onclick = async () => {
+          try {
+            downloadTextFile(`xu-unsynced-backup-${toDateInputValue(Date.now())}.json`, store.exportJSON());
+            await sync.signOutGoogle({ force: true });
+            closeSheet();
+            toast('📦 Đã sao lưu & đăng xuất an toàn (khoản chờ đồng bộ sẽ tự khôi phục khi đăng nhập lại)');
+          } catch (err) {
+            toast('⚠️ ' + escapeHTML(err?.message || 'Không đăng xuất được'));
+          }
+        };
+      });
+      return;
+    }
     try {
       await sync.signOutGoogle();
-      toast('👋 Đã đăng xuất (dữ liệu vẫn giữ trên máy)');
+      toast('👋 Đã đăng xuất (không gian trên máy đã được làm sạch)');
     } catch (err) {
       toast('⚠️ ' + escapeHTML(err?.message || 'Không đăng xuất được'));
     }
   };
+}
+
+function downloadTextFile(filename, text, type = 'application/json') {
+  const file = new File([text], filename, { type });
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function renderSyncAlert() {
+  const el = $('#syncAlert');
+  if (!el) return;
+  const st = sync.getSyncState();
+
+  if (st.versionBlocked) {
+    el.hidden = false;
+    el.className = 'sync-alert';
+    el.innerHTML = `<div class="sync-alert-msg">⚠️ <b>Phiên bản cũ:</b> ${escapeHTML(st.error || 'Vui lòng tải lại trang để tiếp tục đồng bộ an toàn.')}</div><div class="sync-alert-actions"><button class="sync-alert-btn" id="saReload">Tải lại</button></div>`;
+    $('#saReload', el).onclick = () => location.reload();
+    return;
+  }
+
+  if (st.mergeDeferred) {
+    el.hidden = false;
+    el.className = 'sync-alert warn';
+    el.innerHTML = `<div class="sync-alert-msg">📶 ${escapeHTML(st.error || 'Chưa thể kiểm tra dữ liệu đám mây — dữ liệu trên máy vẫn an toàn.')}</div><div class="sync-alert-actions"><button class="sync-alert-btn" id="saRetryMerge">Thử gộp lại</button></div>`;
+    $('#saRetryMerge', el).onclick = () => sync.retryGuestHandoff();
+    return;
+  }
+
+  if (st.rejectedItems.length > 0) {
+    const first = st.rejectedItems[0];
+    const amtTxt = first.amount ? ` (${fmt(first.amount)})` : '';
+    el.hidden = false;
+    el.className = 'sync-alert';
+    el.innerHTML = `<div class="sync-alert-msg">⚠️ <b>${st.rejectedItems.length} thao tác bị từ chối đồng bộ</b>${amtTxt}: ${escapeHTML(first.reason)}</div><div class="sync-alert-actions"><button class="sync-alert-btn" id="saExportErr">Xuất lỗi</button><button class="sync-alert-btn" id="saDismissErr">Đóng</button></div>`;
+    $('#saExportErr', el).onclick = () => {
+      downloadTextFile(`xu-sync-errors-${toDateInputValue(Date.now())}.json`, sync.exportRejectedItemsJSON());
+      toast('📦 Đã xuất file thao tác bị từ chối');
+    };
+    $('#saDismissErr', el).onclick = () => sync.clearRejectedItems();
+    return;
+  }
+
+  el.hidden = true;
+  el.innerHTML = '';
+}
+
+function maybePromptGuestConflict() {
+  const st = sync.getSyncState();
+  if (!st.guestConflict) {
+    conflictPromptOpen = false;
+    return;
+  }
+  if (conflictPromptOpen) return;
+  conflictPromptOpen = true;
+  const { guestCount, email } = st.guestConflict;
+  openSheet(`
+    <h3>Phát hiện dữ liệu trên máy</h3>
+    <p class="sync-desc">Bạn đang có <b>${guestCount} khoản</b> ghi trên máy trước khi đăng nhập, và tài khoản <b>${escapeHTML(email)}</b> cũng đã có dữ liệu trên đám mây. Bạn muốn xử lý thế nào?</p>
+    <div class="btn-row">
+      <button class="btn" id="gcCloud">Dùng đám mây (tải sao lưu máy)</button>
+      <button class="btn primary" id="gcMerge">Gộp vào tài khoản</button>
+    </div>
+  `, body => {
+    $('#gcCloud', body).onclick = async () => {
+      downloadTextFile(`xu-guest-backup-${toDateInputValue(Date.now())}.json`, store.exportJSON());
+      conflictPromptOpen = false;
+      closeSheet();
+      await sync.resolveGuestConflict('cloud');
+    };
+    $('#gcMerge', body).onclick = async () => {
+      conflictPromptOpen = false;
+      closeSheet();
+      await sync.resolveGuestConflict('merge');
+    };
+  });
 }
 
 function updateSettingsFooter() {
@@ -667,7 +781,7 @@ function updateSettingsFooter() {
   if (!foot) return;
   const count = store.getEntries().length;
   const synced = Boolean(sync.getSyncState().user);
-  foot.textContent = `Xu v1.2 · ${count} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
+  foot.textContent = `Xu v2.0-r1 · ${count} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
 }
 
 function openSettings() {
@@ -677,11 +791,11 @@ function openSettings() {
     <h3>Cài đặt</h3>
     <div class="sync-card" id="syncCard"></div>
     <div class="field"><label>Ngân sách mỗi tháng (₫)</label><input class="input num" id="stBudget" inputmode="numeric" placeholder="VD: 8.000.000" value="${s.budget ? fmtDigits(s.budget) : ''}"></div>
-    <div class="set-row"><div><div class="sl">Sao lưu dữ liệu</div><div class="ss">Xuất file JSON để cất giữ</div></div><button class="set-btn" id="stExport">Xuất</button></div>
+    <div class="set-row"><div><div class="sl">Sao lưu dữ liệu</div><div class="ss">Xuất file JSON v2 để cất giữ</div></div><button class="set-btn" id="stExport">Xuất</button></div>
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập lại từ file JSON đã xuất</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
-    <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">Thêm 60 ngày chi tiêu giả để xem thử</div></div><button class="set-btn" id="stDemo">Tạo</button></div>
+    <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">${synced ? 'Chỉ dùng khi chưa đăng nhập để tránh trộn vào dữ liệu đám mây' : 'Thêm 60 ngày chi tiêu giả để xem thử'}</div></div><button class="set-btn" id="stDemo" ${synced ? 'disabled' : ''}>Tạo</button></div>
     <div class="set-row"><div><div class="sl">Xoá toàn bộ</div><div class="ss">Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
-    <div class="foot" id="stFoot">Xu v1.2 · ${s.entries.length} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
+    <div class="foot" id="stFoot">Xu v2.0-r1 · ${s.entries?.length ?? s.transactions.length} khoản · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
   `, body => {
     renderSyncCard($('#syncCard', body));
     const b = $('#stBudget', body);
@@ -706,9 +820,13 @@ function openSettings() {
     });
     $('#stDemo', body).onclick = () => {
       if (!confirm('Thêm dữ liệu mẫu 60 ngày? (có thể xoá sau)')) return;
-      store.seedDemo();
-      closeSheet();
-      toast('✨ Đã tạo dữ liệu mẫu');
+      try {
+        store.seedDemo();
+        closeSheet();
+        toast('✨ Đã tạo dữ liệu mẫu');
+      } catch (err) {
+        toast('⚠️ ' + escapeHTML(err?.message || 'Không tạo được dữ liệu mẫu'));
+      }
     };
     $('#stClear', body).onclick = () => {
       if (!confirm('Xoá TOÀN BỘ khoản chi?')) return;
@@ -824,8 +942,11 @@ function init() {
     if (!document.hidden) { renderGreeting(); renderMonthCard(); renderDateChip(); }
   });
   store.subscribe(onStoreChange);
+  sync.subscribeNotice(msg => toast(msg));
   sync.subscribeSync(() => {
     renderSyncButton();
+    renderSyncAlert();
+    maybePromptGuestConflict();
     if ($('#sheet').classList.contains('open')) {
       renderSyncCard();
       updateSettingsFooter();
@@ -838,6 +959,7 @@ function init() {
   renderMonthCard();
   renderQuick();
   renderSyncButton();
+  renderSyncAlert();
   sync.initSync();
   registerSW();
 }
