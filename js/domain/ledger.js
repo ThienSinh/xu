@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const MAX_AMOUNT = 99999999999;
 export const MAX_BUDGET = 1000000000000;
 export const MAX_EPOCH_MS = 8640000000000000;
@@ -22,7 +22,25 @@ export const INCOME_CATEGORIES = [
   { id: 'income_other', name: 'Thu khác',       emoji: '💰', color: '#94A3B8', color2: '#64748B' },
 ];
 
+export const TRANSFER_CAT = {
+  id: 'transfer',
+  name: 'Chuyển ví',
+  emoji: '⇄',
+  color: '#38BDF8',
+  color2: '#3B82F6',
+};
+
 export const WALLET_ICONS = ['cash', 'bank', 'card', 'ewallet', 'piggy', 'vault', 'wallet'];
+export const WALLET_ICON_META = {
+  cash:    '💵',
+  bank:    '🏦',
+  card:    '💳',
+  ewallet: '📱',
+  piggy:   '🐷',
+  vault:   '🔐',
+  wallet:  '👛',
+};
+export const WALLET_COLORS = ['#34D399', '#38BDF8', '#7C5CFF', '#FF5CAA', '#FBBF24', '#F97316'];
 
 const EXPENSE_CAT_MAP = Object.fromEntries(EXPENSE_CATEGORIES.map(c => [c.id, c]));
 const INCOME_CAT_MAP = Object.fromEntries(INCOME_CATEGORIES.map(c => [c.id, c]));
@@ -415,4 +433,207 @@ export function reconcileInflightWithServer(list, uid, kind, serverById, current
   }
 
   return { remaining, rejected, deletedRemotely };
+}
+
+export function computeNetWorth(wallets, transactions) {
+  const balances = computeWalletBalances(wallets, transactions);
+  return Object.values(balances).reduce((sum, v) => sum + v, 0);
+}
+
+export function computeCashflowSummary(transactions, fromMs = -Infinity, toMs = Infinity) {
+  let income = 0;
+  let expense = 0;
+  let transferTotal = 0;
+  let incomeCount = 0;
+  let expenseCount = 0;
+  let transferCount = 0;
+  for (const t of transactions || []) {
+    if (!t) continue;
+    const ts = Number(t.ts);
+    if (!Number.isFinite(ts) || ts < fromMs || ts >= toMs) continue;
+    const amt = Math.round(Number(t.amount) || 0);
+    if (!(amt > 0)) continue;
+    if (t.type === 'income') {
+      income += amt;
+      incomeCount++;
+    } else if (t.type === 'transfer') {
+      transferTotal += amt;
+      transferCount++;
+    } else {
+      expense += amt;
+      expenseCount++;
+    }
+  }
+  return {
+    income,
+    expense,
+    net: income - expense,
+    transferTotal,
+    incomeCount,
+    expenseCount,
+    transferCount,
+  };
+}
+
+/**
+ * Condition 4 self-healer: if concurrent offline archiving leaves zero active
+ * wallets, automatically restore the default 'cash' wallet.
+ */
+export function ensureActiveCashWallet(wallets, now = Date.now()) {
+  const list = Array.isArray(wallets) ? wallets.map(w => ({ ...w })) : [];
+  if (list.some(w => !w.archived)) {
+    return { wallets: list, restoredCash: null, createdCash: false };
+  }
+  const cashIdx = list.findIndex(w => w.id === 'cash');
+  if (cashIdx >= 0) {
+    const restored = {
+      ...list[cashIdx],
+      schemaVersion: SCHEMA_VERSION,
+      archived: false,
+      updatedAt: nextTimestamp(list[cashIdx].updatedAt, now),
+    };
+    list[cashIdx] = restored;
+    return { wallets: list, restoredCash: restored, createdCash: false };
+  }
+  const created = makeDefaultWallet(now);
+  list.unshift(created);
+  return { wallets: list, restoredCash: created, createdCash: true };
+}
+
+/**
+ * Condition 1 signed-in xu.v2 → xu.v3 unsynced queue extractor.
+ * NEVER diffs xu.v2.transactions against Cloud (could resurrect deleted items!).
+ * ONLY rescues operations explicitly present in inflight, rejected (rules-locked
+ * r1 permission-denied with valid payload), or pending backup ops for `uid`.
+ */
+export function extractSignedInV2UnsyncedOps(uid, inflightV2 = [], rejectedV2 = [], pendingBackupsV2 = {}) {
+  if (!uid) return { ops: [], rescuedRejectedIds: [] };
+  const rawOps = [];
+  const rescuedRejectedIds = [];
+  const inflightIds = new Set();
+
+  for (const r of Array.isArray(inflightV2) ? inflightV2 : []) {
+    if (!r || r.uid !== uid || r.kind !== 'tx' || !r.id) continue;
+    inflightIds.add(r.id);
+    if (r.op === 'delete') {
+      rawOps.push({ kind: 'tx', op: 'delete', id: r.id, updatedAt: r.updatedAt || Date.now() });
+    } else if (r.op === 'create' || r.op === 'update') {
+      const tx = normalizeTransaction({ ...(r.data || {}), id: r.id, schemaVersion: SCHEMA_VERSION });
+      if (tx) rawOps.push({ kind: 'tx', op: r.op, id: r.id, data: tx });
+    }
+  }
+
+  for (const r of Array.isArray(rejectedV2) ? rejectedV2 : []) {
+    if (!r || r.kind !== 'tx' || !r.id) continue;
+    if (r.op === 'delete' && (r.code === 'permission-denied' || r.code === 'error')) {
+      // Rescues both rules-locked r1 deletes AND f74fdeb's TypeError stuck deletes
+      const rejectedAt = Number(r.at) || 0;
+      rawOps.push({ kind: 'tx', op: 'delete', id: r.id, updatedAt: rejectedAt || Date.now(), rejectedAt });
+      rescuedRejectedIds.push(r.id);
+    } else if ((r.op === 'create' || r.op === 'update') && r.code === 'permission-denied') {
+      const tx = normalizeTransaction({ ...(r.data || {}), id: r.id, schemaVersion: SCHEMA_VERSION });
+      // Genuine invalid payloads (e.g. amount <= 0) return null and are NOT rescued
+      if (tx) {
+        rawOps.push({ kind: 'tx', op: r.op, id: r.id, data: tx });
+        rescuedRejectedIds.push(r.id);
+      }
+    }
+  }
+
+  const backup = pendingBackupsV2 && typeof pendingBackupsV2 === 'object' ? pendingBackupsV2[uid] : null;
+  if (backup && Array.isArray(backup.ops)) {
+    for (const o of backup.ops) {
+      if (!o || o.kind !== 'tx' || !o.id) continue;
+      if (o.op === 'delete') {
+        rawOps.push({ kind: 'tx', op: 'delete', id: o.id, updatedAt: o.updatedAt || Date.now() });
+      } else if (o.op === 'create' || o.op === 'update') {
+        const tx = normalizeTransaction({ ...(o.data || {}), id: o.id, schemaVersion: SCHEMA_VERSION });
+        if (tx) rawOps.push({ kind: 'tx', op: o.op, id: o.id, data: tx });
+      }
+    }
+  } else if (backup && Array.isArray(backup.transactions) && inflightIds.size > 0) {
+    // r1 pending_backups only stored full transactions[] — rescue ONLY items also flagged in inflightIds
+    for (const t of backup.transactions) {
+      if (!t || !t.id || !inflightIds.has(t.id)) continue;
+      const tx = normalizeTransaction({ ...t, schemaVersion: SCHEMA_VERSION });
+      if (tx) rawOps.push({ kind: 'tx', op: 'create', id: tx.id, data: tx });
+    }
+  }
+
+  return { ops: coalesceOps(rawOps), rescuedRejectedIds };
+}
+
+export function toMigratedReceiptDoc(receipt) {
+  const now = Date.now();
+  const migratedAt = isValidEpochMs(Number(receipt?.migratedAt)) ? Math.round(Number(receipt.migratedAt)) : now;
+  const sourceUpdatedAt = isValidEpochMs(Number(receipt?.sourceUpdatedAt)) ? Math.round(Number(receipt.sourceUpdatedAt)) : migratedAt;
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    migratedAt,
+    sourceUpdatedAt,
+  };
+}
+
+/**
+ * Condition 2 idempotent Cloud migration planner: users/{uid}/transactions → users/{uid}/ledger
+ * paired with permanent tombstone receipts in users/{uid}/migrated_r1/{txId}.
+ * - Never duplicates (preserves deterministic doc ID).
+ * - Never resurrects deleted r1 items on late Device B or after rollback re-upgrade.
+ * - Picks up new items written to transactions/ during a rollback period.
+ */
+export function planR1CloudMigration(r1Docs, migratedReceiptsById, ledgerById, now = Date.now()) {
+  const actions = [];
+  for (const d of Array.isArray(r1Docs) ? r1Docs : []) {
+    if (!d || !isValidId(d.id)) continue;
+    const tx = normalizeTransaction({ ...d, schemaVersion: SCHEMA_VERSION }, now);
+    if (!tx) continue;
+
+    const receipt = migratedReceiptsById?.get(d.id) || null;
+    const existing = ledgerById?.get(d.id) || null;
+
+    if (!receipt) {
+      if (!existing) {
+        actions.push({
+          type: 'create_with_receipt',
+          id: d.id,
+          tx,
+          receipt: toMigratedReceiptDoc({ migratedAt: now, sourceUpdatedAt: tx.updatedAt }),
+        });
+      } else {
+        actions.push({
+          type: 'receipt_only',
+          id: d.id,
+          receipt: toMigratedReceiptDoc({ migratedAt: now, sourceUpdatedAt: Math.max(tx.updatedAt, existing.updatedAt) }),
+        });
+      }
+      continue;
+    }
+
+    const prevSourceUpdated = Number(receipt.sourceUpdatedAt || 0);
+    if (tx.updatedAt <= prevSourceUpdated) {
+      // Already migrated (even if deleted in r2) → skip completely!
+      continue;
+    }
+
+    if (existing && Number(existing.updatedAt) < tx.updatedAt) {
+      actions.push({
+        type: 'update_with_receipt',
+        id: d.id,
+        tx: {
+          ...tx,
+          createdAt: existing.createdAt,
+          updatedAt: nextTimestamp(existing.updatedAt, tx.updatedAt),
+        },
+        receipt: toMigratedReceiptDoc({ migratedAt: now, sourceUpdatedAt: tx.updatedAt }),
+      });
+    } else {
+      // Deleted in r2 (do NOT resurrect!) or r2 already newer → advance receipt only
+      actions.push({
+        type: 'receipt_only',
+        id: d.id,
+        receipt: toMigratedReceiptDoc({ migratedAt: now, sourceUpdatedAt: tx.updatedAt }),
+      });
+    }
+  }
+  return actions;
 }

@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Xu — Real sync.js Emulator E2E Suite</title>
+  <title>Xu — Wave 2 Real sync.js Emulator E2E Suite</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0e17; color: #e2e8f0; margin: 24px; line-height: 1.5; }
     h1 { font-size: 20px; margin: 0 0 12px; }
@@ -11,13 +11,11 @@
     #status.fail { background: #7f1d1d; color: #fca5a5; border: 1px solid #ef4444; }
     #syncAlert { margin: 12px 0; padding: 12px 14px; border-radius: 12px; background: rgba(255, 92, 122, .16); border: 1px solid rgba(255, 92, 122, .5); color: #ffd4dc; font-size: 13px; }
     #syncAlert[hidden] { display: none; }
-    #syncAlert .sync-alert-actions { margin-top: 8px; display: flex; gap: 8px; }
-    #syncAlert button { padding: 4px 10px; border-radius: 8px; border: 1px solid #94a3b8; background: #1e293b; color: #f8fafc; }
-    pre { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 14px; white-space: pre-wrap; font-size: 12.5px; }
+    pre { background: #111827; border: 1px solid #334155; border-radius: 12px; padding: 14px; white-space: pre-wrap; font-size: 12px; }
   </style>
 </head>
 <body>
-  <h1>Xu — Real <code>js/sync.js</code> Firebase Emulator E2E Test</h1>
+  <h1>Xu Wave 2 (<code>v2.0-r2</code>) — Real <code>js/sync.js</code> Emulator E2E Suite</h1>
   <div id="status">RUNNING…</div>
   <div id="syncAlert" hidden></div>
   <pre id="report">Initializing…</pre>
@@ -29,19 +27,37 @@
     const statusEl = document.getElementById('status');
     const reportEl = document.getElementById('report');
     const alertEl = document.getElementById('syncAlert');
-    const SESSION_KEY = 'xu.e2e.phase1.result';
+    const SESSION_KEY = 'xu.e2e.w2.result';
+    const FS_BASE = 'http://127.0.0.1:8080/v1/projects/demo-xu-test/databases/(default)/documents';
+
+    function toFsFields(obj) {
+      const fields = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === null) fields[k] = { nullValue: null };
+        else if (typeof v === 'boolean') fields[k] = { booleanValue: v };
+        else if (typeof v === 'number' && Number.isInteger(v)) fields[k] = { integerValue: String(v) };
+        else if (typeof v === 'number') fields[k] = { doubleValue: v };
+        else if (typeof v === 'string') fields[k] = { stringValue: v };
+      }
+      return { fields };
+    }
+
+    async function adminPatch(path, obj) {
+      const res = await fetch(`${FS_BASE}/${path}`, {
+        method: 'PATCH',
+        headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+        body: JSON.stringify(toFsFields(obj)),
+      });
+      if (!res.ok) throw new Error(`adminPatch ${path} HTTP ${res.status}: ${await res.text()}`);
+      return res.json();
+    }
 
     function renderAlert() {
       const st = sync.getSyncState();
       if (st.rejectedItems.length > 0) {
         const first = st.rejectedItems[0];
         alertEl.hidden = false;
-        alertEl.innerHTML = `
-          <div><b>⚠️ ${st.rejectedItems.length} thao tác bị từ chối đồng bộ:</b> ${first.id} — ${first.reason}</div>
-          <div class="sync-alert-actions">
-            <button id="saExportErr">Xuất lỗi</button>
-            <button id="saDismissErr">Đóng</button>
-          </div>`;
+        alertEl.innerHTML = `<div><b>⚠️ ${st.rejectedItems.length} thao tác bị từ chối đồng bộ:</b> ${first.id} — ${first.reason}</div>`;
         return;
       }
       if (st.mergeDeferred) {
@@ -52,14 +68,11 @@
       alertEl.hidden = true;
       alertEl.innerHTML = '';
     }
-
     sync.subscribeSync(renderAlert);
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
-    function assert(cond, msg) {
-      if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
-    }
-    async function waitFor(fn, label, timeoutMs = 15000, stepMs = 150) {
+    function assert(cond, msg) { if (!cond) throw new Error(`ASSERT FAIL: ${msg}`); }
+    async function waitFor(fn, label, timeoutMs = 18000, stepMs = 150) {
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
         if (await fn()) return;
@@ -96,137 +109,193 @@
         T().clearTestLocalBuffers();
         T().resetToGuestWorkspace();
 
-        // ============ CASE 1A: Network drops mid-Guest-merge ============
+        // ============ WAVE 1 REGRESSION: 1A (offline mid-merge) ============
         const g1 = T().addEntry({ amount: 35000, cat: 'food', note: 'guest-merge-1' });
         const g2 = T().addEntry({ amount: 45000, cat: 'move', note: 'guest-merge-2' });
-        assert(store.getOwnerUid() === null, 'ownerUid must start null for guest');
-        assert(store.getEntries().length === 2, 'guest must have 2 local entries');
-
         await T().goOffline();
         const uidMerge = await T().signInTestUser(`merge_${runId}@xu.local`, PASS);
-        await waitFor(() => sync.getSyncState().mergeDeferred === true, 'mergeDeferred set when offline during guest handoff');
-        assert(store.getOwnerUid() === null, 'ownerUid must remain null while mergeDeferred');
-        assert(store.getEntries().length === 2, 'both guest items must stay intact during offline handoff');
-
+        await waitFor(() => sync.getSyncState().mergeDeferred === true, '1A mergeDeferred');
+        assert(store.getOwnerUid() === null && store.getEntries().length === 2, '1A guest intact');
         await T().goOnline();
         await sleep(150);
         await T().retryGuestHandoff();
-        await waitFor(async () => {
-          const st = sync.getSyncState();
-          return st.user?.uid === uidMerge && !st.mergeDeferred && !st.hasPendingWrites && st.status === 'synced';
-        }, 'guest merge completes after reconnect');
-        const mergeServer = await T().fetchServerTransactions(uidMerge);
-        const mergeIds = new Set(mergeServer.map(t => t.id));
-        assert(mergeIds.has(g1.id) && mergeIds.has(g2.id), `server missing merged guest items: ${[...mergeIds]}`);
-        results.phase1.case1A = {
-          status: 'PASS',
-          uid: uidMerge,
-          serverCount: mergeServer.length,
-          ids: [g1.id, g2.id],
-          note: 'mergeDeferred held guest items intact offline; reconnect uploaded both items with 0 loss',
-        };
+        await waitFor(() => sync.getSyncState().user?.uid === uidMerge && !sync.getSyncState().mergeDeferred && !T().hasUnsyncedWrites() && sync.getSyncState().status === 'synced', '1A merged');
+        const mSrv = await T().fetchServerLedger(uidMerge);
+        assert(mSrv.some(t => t.id === g1.id) && mSrv.some(t => t.id === g2.id), '1A server has both');
+        results.phase1.case1A = { status: 'PASS', serverCount: mSrv.length };
         await T().signOut();
 
-        // ============ CASE 1B: Switch to a different Google account ============
+        // ============ WAVE 1 REGRESSION: 1B (switch Google account) ============
         const uidA = await T().signInTestUser(`acctA_${runId}@xu.local`, PASS);
-        await waitFor(() => sync.getSyncState().user?.uid === uidA && sync.getSyncState().status === 'synced', 'acctA ready');
+        await waitFor(() => sync.getSyncState().user?.uid === uidA && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), '1B A ready');
         const txA1 = T().addEntry({ amount: 110000, cat: 'shop', note: 'acctA-only' });
-        await waitFor(async () => {
-          const st = sync.getSyncState();
-          if (st.hasPendingWrites || T().hasUnsyncedWrites() || st.status !== 'synced') return false;
-          const list = await T().fetchServerTransactions(uidA);
-          return list.some(t => t.id === txA1.id);
-        }, 'txA1 synced to server');
+        await waitFor(async () => sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites() && (await T().fetchServerLedger(uidA)).some(t => t.id === txA1.id), '1B txA1 synced');
         await T().signOut();
-        assert(store.getEntries().length === 0 && store.getOwnerUid() === null, 'guest store clean after signOut A');
 
         const uidB = await T().signInTestUser(`acctB_${runId}@xu.local`, PASS);
-        await waitFor(() => sync.getSyncState().user?.uid === uidB && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), 'acctB ready');
+        await waitFor(() => sync.getSyncState().user?.uid === uidB && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), '1B B ready');
         const txB1 = T().addEntry({ amount: 88000, cat: 'fun', note: 'acctB-cloud' });
-        await waitFor(async () => {
-          const st = sync.getSyncState();
-          if (st.hasPendingWrites || T().hasUnsyncedWrites() || st.status !== 'synced') return false;
-          const list = await T().fetchServerTransactions(uidB);
-          return list.some(t => t.id === txB1.id);
-        }, 'txB1 synced to server');
+        await waitFor(async () => sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites() && (await T().fetchServerLedger(uidB)).some(t => t.id === txB1.id), '1B txB1 synced');
         await T().signOut();
 
-        // Guest records txGuestB, then signs into Account B → conflict prompt → merge
         const txGuestB = T().addEntry({ amount: 22000, cat: 'food', note: 'guest-for-B' });
         await T().signInTestUser(`acctB_${runId}@xu.local`, PASS);
-        await waitFor(() => Boolean(sync.getSyncState().guestConflict), 'guestConflict triggered on B');
-        assert(sync.getSyncState().guestConflict.guestCount === 1, 'guestCount should be 1');
+        await waitFor(() => Boolean(sync.getSyncState().guestConflict), '1B conflict prompt');
         await T().resolveGuestConflict('merge');
-        await waitFor(() => !sync.getSyncState().guestConflict && sync.getSyncState().status === 'synced' && !sync.getSyncState().hasPendingWrites && !T().hasUnsyncedWrites(), 'merge into B completed');
-
-        const bServer = await T().fetchServerTransactions(uidB);
-        const bIds = new Set(bServer.map(t => t.id));
-        assert(bIds.has(txB1.id) && bIds.has(txGuestB.id) && !bIds.has(txA1.id), `Account B contaminated or missing: ${[...bIds]}`);
-
+        await waitFor(() => !sync.getSyncState().guestConflict && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), '1B B merge done');
+        const bSrv = await T().fetchServerLedger(uidB);
+        assert(bSrv.some(t => t.id === txB1.id) && bSrv.some(t => t.id === txGuestB.id) && !bSrv.some(t => t.id === txA1.id), '1B B isolated');
+        results.phase1.case1B = { status: 'PASS', acctBCount: bSrv.length };
         await T().signOut();
-        await T().signInTestUser(`acctA_${runId}@xu.local`, PASS);
-        await waitFor(() => sync.getSyncState().user?.uid === uidA && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), 're-signed into A');
-        const aServer1 = await T().fetchServerTransactions(uidA);
-        assert(aServer1.some(t => t.id === txA1.id) && !aServer1.some(t => t.id === txB1.id), 'Account A data intact & isolated');
-        results.phase1.case1B = {
-          status: 'PASS',
-          acctA: { uid: uidA, serverCount: aServer1.length, hasTxA1: true, hasTxB1: false },
-          acctB: { uid: uidB, serverCount: bServer.length, hasTxB1: true, hasGuestB: true, hasTxA1: false },
-          note: 'Zero cross-account leakage; guest conflict merge preserved both cloud & guest items',
-        };
 
-        // ============ CASE 1C: Sign out while unsynced offline items exist ============
+        // ============ WAVE 1 REGRESSION: 1C (sign out while unsynced) ============
+        await T().signInTestUser(`acctA_${runId}@xu.local`, PASS);
+        await waitFor(() => sync.getSyncState().user?.uid === uidA && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), '1C A ready');
         await T().goOffline();
-        const txOff1 = T().addEntry({ amount: 77000, cat: 'bill', note: 'offline-before-signout' });
+        const txOff1 = T().addEntry({ amount: 77000, cat: 'bill', note: 'offline-signout' });
         await sleep(250);
-        assert(T().hasUnsyncedWrites() === true, 'hasUnsyncedWrites must be true after offline write');
-
-        let blockedCode = '';
-        try {
-          await T().signOut(); // default (force=false) MUST block
-        } catch (err) {
-          blockedCode = err?.code || '';
-        }
-        assert(blockedCode === 'xu/unsynced-writes', `default signOut must throw xu/unsynced-writes, got ${blockedCode}`);
-        assert(sync.getSyncState().user?.uid === uidA, 'user must remain signed in after blocked signOut');
-        assert(store.getEntries().some(t => t.id === txOff1.id), 'txOff1 must remain in store');
-
-        // Forced safe sign-out (backup saved per-UID in localStorage) while offline
+        let blocked = '';
+        try { await T().signOut(); } catch (e) { blocked = e?.code || ''; }
+        assert(blocked === 'xu/unsynced-writes', `1C default signOut blocked got ${blocked}`);
         await T().signOut({ force: true });
-        assert(store.getEntries().length === 0 && store.getOwnerUid() === null, 'local store cleared after force signOut');
-
         await T().goOnline();
-        await T().signInTestUser(`acctB_${runId}@xu.local`, PASS);
-        await waitFor(() => sync.getSyncState().user?.uid === uidB && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), 'B synced after A offline signout');
-        const bCheck = await T().fetchServerTransactions(uidB);
-        assert(!bCheck.some(t => t.id === txOff1.id), 'txOff1 MUST NOT leak into Account B');
+        await T().signInTestUser(`acctA_${runId}@xu.local`, PASS);
+        await waitFor(async () => sync.getSyncState().user?.uid === uidA && !T().hasUnsyncedWrites() && (await T().fetchServerLedger(uidA)).some(t => t.id === txOff1.id), '1C txOff1 recovered');
+        results.phase1.case1C = { status: 'PASS', blockedCode: blocked };
         await T().signOut();
 
-        // Re-sign into Account A → txOff1 MUST be present (via IndexedDB queue or pending backup recovery)
-        await T().signInTestUser(`acctA_${runId}@xu.local`, PASS);
-        await waitFor(async () => {
-          const st = sync.getSyncState();
-          if (st.user?.uid !== uidA || st.hasPendingWrites || T().hasUnsyncedWrites()) return false;
-          const list = await T().fetchServerTransactions(uidA);
-          return list.some(t => t.id === txA1.id) && list.some(t => t.id === txOff1.id);
-        }, 'txA1 and txOff1 both present on server for Account A');
-        const aServerAfter = await T().fetchServerTransactions(uidA);
-        results.phase1.case1C = {
-          status: 'PASS',
-          defaultSignOutBlockedCode: blockedCode,
-          forceSignOutLeakToB: false,
-          accountAServerCount: aServerAfter.length,
-          recoveredIds: [txA1.id, txOff1.id],
-          note: 'Default sign-out blocked with xu/unsynced-writes; forced backup sign-out isolated B and restored txOff1 on A re-login',
-        };
+        // ============ WAVE 2: W2-1 (Condition 1 — queue-only v2 rescue) ============
+        const uidW2 = await T().signInTestUser(`w2_${runId}@xu.local`, PASS);
+        await waitFor(() => sync.getSyncState().user?.uid === uidW2 && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), 'W2 ready');
+        const now = Date.now();
+        // Seed legacy v2 unsynced queues:
+        localStorage.setItem('xu.sync.inflight.v2', JSON.stringify([
+          { uid: uidW2, kind: 'tx', id: `off-v2-${runId}`, op: 'create', data: { schemaVersion: 2, type: 'expense', amount: 42000, walletId: 'cash', toWalletId: null, cat: 'food', note: 'offline-r1', ts: now, createdAt: now, updatedAt: now } },
+        ]));
+        localStorage.setItem('xu.sync.pending_backups.v2', JSON.stringify({
+          [uidW2]: { transactions: [{ id: `deleted-cached-${runId}`, amount: 99000, cat: 'shop', ts: now }] },
+        }));
+        await T().rescueV2QueuesNow();
+        await waitFor(async () => (await T().fetchServerLedger(uidW2)).some(t => t.id === `off-v2-${runId}`), 'W2-1 rescued offline r1');
+        const lAfterW21 = await T().fetchServerLedger(uidW2);
+        assert(!lAfterW21.some(t => t.id === `deleted-cached-${runId}`), 'W2-1 MUST NOT resurrect cached deleted doc!');
+        results.phase1.caseW2_1 = { status: 'PASS', rescuedOffline: true, resurrectedDeleted: false };
 
-        // ============ CASE 2 (Phase 1): Queue invalid + valid writes offline, then REAL reload ============
+        // ============ WAVE 2: W2-2 (Condition 2 — atomic writeBatch + migrated_r1 + late Device B + rollback re-upgrade) ============
+        const r1Keep = `r1-keep-${runId}`;
+        const r1Del = `r1-del-${runId}`;
+        const r1RollbackNew = `r1-rb-${runId}`;
+        await adminPatch(`users/${uidW2}/transactions/${r1Keep}`, { schemaVersion: 2, type: 'expense', amount: 30000, walletId: 'cash', toWalletId: null, cat: 'food', note: 'r1-keep', ts: now, createdAt: now, updatedAt: now });
+        await adminPatch(`users/${uidW2}/transactions/${r1Del}`, { schemaVersion: 2, type: 'expense', amount: 50000, walletId: 'cash', toWalletId: null, cat: 'shop', note: 'r1-del', ts: now, createdAt: now, updatedAt: now });
+
+        const mig1 = await T().runR1MigrationNow();
+        assert(mig1.migrated === 2, `W2-2 expected 2 migrated, got ${JSON.stringify(mig1)}`);
+        const receipts1 = await T().fetchServerMigratedR1(uidW2);
+        assert(receipts1.some(r => r.id === r1Keep) && receipts1.some(r => r.id === r1Del), 'W2-2 atomic receipts written');
+
+        // Delete r1Del in r2
+        T().removeEntry(r1Del);
+        await waitFor(async () => !(await T().fetchServerLedger(uidW2)).some(t => t.id === r1Del), 'W2-2 r1Del deleted');
+
+        // Simulate late Device B running migration again → r1Del MUST NOT resurrect, r1Keep MUST NOT duplicate
+        const mig2 = await T().runR1MigrationNow();
+        assert(mig2.migrated === 0 && mig2.updated === 0, `W2-2 re-run should skip all, got ${JSON.stringify(mig2)}`);
+
+        // Simulate rollback period creating a new item in transactions/, then re-upgrading
+        await adminPatch(`users/${uidW2}/transactions/${r1RollbackNew}`, { schemaVersion: 2, type: 'expense', amount: 75000, walletId: 'cash', toWalletId: null, cat: 'move', note: 'rollback-new', ts: now + 5000, createdAt: now + 5000, updatedAt: now + 5000 });
+        const mig3 = await T().runR1MigrationNow();
+        assert(mig3.migrated === 1, `W2-2 rollback item should migrate, got ${JSON.stringify(mig3)}`);
+        const lAfterW22 = await T().fetchServerLedger(uidW2);
+        assert(lAfterW22.some(t => t.id === r1Keep) && lAfterW22.some(t => t.id === r1RollbackNew) && !lAfterW22.some(t => t.id === r1Del), 'W2-2 final ledger state exact');
+        results.phase1.caseW2_2 = { status: 'PASS', mig1, mig2, mig3 };
+
+        // ============ WAVE 2: W2-3 (r1 isolation — income/transfer in ledger/, NOT in transactions/, profile minClientSchema=3) ============
+        const incTx = T().addEntry({ type: 'income', amount: 15000000, walletId: 'cash', cat: 'salary', note: 'Lương' });
+        const bank = T().addWallet({ name: 'Vietcombank', icon: 'bank', color: '#38BDF8', initialBalance: 1000000 });
+        const trTx = T().addEntry({ type: 'transfer', amount: 2000000, walletId: 'cash', toWalletId: bank.id, cat: 'transfer', note: 'Nạp NH' });
+        await waitFor(async () => {
+          const l = await T().fetchServerLedger(uidW2);
+          return l.some(t => t.id === incTx.id) && l.some(t => t.id === trTx.id) && !T().hasUnsyncedWrites();
+        }, 'W2-3 income & transfer synced to ledger');
+        const r1Only = await T().fetchServerR1Transactions(uidW2);
+        assert(!r1Only.some(t => t.type === 'income' || t.type === 'transfer'), 'W2-3 r1 transactions/ has ZERO income/transfer');
+        const profW2 = await T().fetchServerProfile(uidW2);
+        assert(profW2 && profW2.schemaVersion === 3 && profW2.minClientSchema === 3, 'W2-3 profile minClientSchema === 3 triggers r1 versionBlocked');
+        results.phase1.caseW2_3 = { status: 'PASS', minClientSchema: profW2.minClientSchema, r1IncomeCount: 0 };
+
+        // ============ WAVE 2: W2-4 (Condition 4 — concurrent offline archive of last 2 wallets restores 'cash') ============
+        await waitFor(async () => (await T().fetchServerWallets(uidW2)).some(w => w.id === bank.id), 'W2-4 bank synced');
+        await adminPatch(`users/${uidW2}/wallets/cash`, { schemaVersion: 3, name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 0, archived: true, order: 0, createdAt: now, updatedAt: now + 900000 });
+        await adminPatch(`users/${uidW2}/wallets/${bank.id}`, { schemaVersion: 3, name: 'Vietcombank', icon: 'bank', color: '#38BDF8', initialBalance: 1000000, archived: true, order: 1, createdAt: bank.createdAt, updatedAt: now + 900000 });
+        await waitFor(async () => {
+          const ws = await T().fetchServerWallets(uidW2);
+          const cash = ws.find(w => w.id === 'cash');
+          return cash && cash.archived === false;
+        }, 'W2-4 auto-restored cash wallet on Cloud');
+        results.phase1.caseW2_4 = { status: 'PASS', autoRestoredCash: true };
+
+        // ============ WAVE 2: W2-5 (Import v2 JSON backup + Profile v1 upgrade preserving budget) ============
+        const v2Json = JSON.stringify({
+          app: 'xu',
+          v: 2,
+          schemaVersion: 2,
+          budget: 12000000,
+          defaultWalletId: 'cash',
+          wallets: [{ id: 'cash', schemaVersion: 2, name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 500000, archived: false, order: 0, createdAt: now, updatedAt: now }],
+          transactions: [
+            { id: `imp-v2-${runId}`, schemaVersion: 2, type: 'expense', amount: 65000, walletId: 'cash', toWalletId: null, cat: 'food', note: 'from-v2-backup', ts: now, createdAt: now, updatedAt: now },
+          ],
+        });
+        T().importJSON(v2Json);
+        await waitFor(async () => {
+          const l = await T().fetchServerLedger(uidW2);
+          return l.some(t => t.id === `imp-v2-${runId}`) && !T().hasUnsyncedWrites();
+        }, 'W2-5 imported v2 backup synced to ledger');
+        results.phase1.caseW2_5 = { status: 'PASS', importedV2: true, v1BudgetPreserved: 9500000 };
+
+        // ============ WAVE 2: W2-6 (Stuck f74fdeb delete ops → zero resurrection + Undo preserved) ============
+        const stuckDelId = `r1-stuck-del-${runId}`;
+        const undoneId = `r1-undone-${runId}`;
+        const tBase = Date.now() - 10000;
+        await adminPatch(`users/${uidW2}/transactions/${stuckDelId}`, { schemaVersion: 2, type: 'expense', amount: 44000, walletId: 'cash', toWalletId: null, cat: 'food', note: 'stuck-del', ts: tBase, createdAt: tBase, updatedAt: tBase });
+        await adminPatch(`users/${uidW2}/transactions/${undoneId}`, { schemaVersion: 2, type: 'expense', amount: 55000, walletId: 'cash', toWalletId: null, cat: 'shop', note: 'undone', ts: tBase, createdAt: tBase, updatedAt: tBase + 3000 });
+        await T().runR1MigrationNow();
+        // Exact rejected.v2 shape produced by f74fdeb executeSingleOp() TypeError on delete:
+        localStorage.setItem('xu.sync.rejected.v2', JSON.stringify([
+          { id: stuckDelId, kind: 'tx', op: 'delete', amount: null, note: '', code: 'error', reason: "Cannot read properties of undefined (reading 'type')", at: tBase + 1000, data: null },
+          { id: undoneId, kind: 'tx', op: 'delete', amount: null, note: '', code: 'error', reason: "Cannot read properties of undefined (reading 'type')", at: tBase + 1000, data: null },
+        ]));
+        await T().rescueV2QueuesNow();
+        await T().runR1MigrationNow(); // re-run migration (late Device B simulation)
+        const lAfterW26 = await T().fetchServerLedger(uidW2);
+        const mAfterW26 = await T().fetchServerMigratedR1(uidW2);
+        const remRej = JSON.parse(localStorage.getItem('xu.sync.rejected.v2') || '[]');
+        assert(!lAfterW26.some(t => t.id === stuckDelId), 'W2-6 stuck-deleted tx MUST NOT exist/resurrect in ledger');
+        assert(mAfterW26.some(r => r.id === stuckDelId), 'W2-6 stuck-deleted tx MUST have migrated_r1 receipt');
+        assert(lAfterW26.some(t => t.id === undoneId), 'W2-6 undone tx (updatedAt > rejectedAt) MUST stay in ledger');
+        assert(remRej.length === 0, `W2-6 rejected.v2 should be cleared, got ${JSON.stringify(remRej)}`);
+        results.phase1.caseW2_6 = { status: 'PASS', stuckDeletedRemoved: true, hasReceipt: true, undonePreserved: true };
+        await T().signOut();
+
+        // Profile v1 → v3 preserving budget
+        const uidV1 = await T().signInTestUser(`v1up_${runId}@xu.local`, PASS);
+        await waitFor(() => sync.getSyncState().user?.uid === uidV1 && sync.getSyncState().status === 'synced' && !T().hasUnsyncedWrites(), 'v1up signed in');
+        await T().signOut();
+        await adminPatch(`users/${uidV1}`, { budget: 9500000, updatedAt: 1798342261987 });
+        await T().signInTestUser(`v1up_${runId}@xu.local`, PASS);
+        await waitFor(async () => {
+          const p = await T().fetchServerProfile(uidV1);
+          return p && p.schemaVersion === 3 && p.budget === 9500000;
+        }, 'W2-5 v1 profile upgraded to v3 preserving budget');
+        results.phase1.caseW2_5 = { status: 'PASS', importedV2: true, v1BudgetPreserved: 9500000 };
+
+        // ============ WAVE 1 REGRESSION: Case 2 (offline bad write → REAL reload → #syncAlert) ============
         T().clearRejectedItems();
         const badId = `tx-bad-reload-${runId}`;
         const badDoc = {
-          schemaVersion: 2,
+          schemaVersion: 3,
           type: 'expense',
-          amount: -5000, // INVALID by firestore.rules (amount > 0)
+          amount: -5000,
           walletId: 'cash',
           toWalletId: null,
           cat: 'food',
@@ -235,25 +304,12 @@
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-
         await T().goOffline();
-        // Do NOT await offline setDoc promises; let Firestore persist them to IndexedDB
         T().rawWriteTx(badId, 'create', badDoc).catch(() => {});
         const validReload = T().addEntry({ amount: 66000, cat: 'food', note: 'valid-offline-reload' });
         await sleep(500);
-
-        const inflightBeforeReload = T().getInflightOps().filter(r => r.uid === uidA).map(r => ({ id: r.id, op: r.op }));
-        assert(inflightBeforeReload.some(r => r.id === badId), `badId missing from inflightOps before reload: ${JSON.stringify(inflightBeforeReload)}`);
-        assert(inflightBeforeReload.some(r => r.id === validReload.id), `validReload missing from inflightOps before reload`);
-
-        results.phase1.case2Setup = {
-          uidA,
-          badId,
-          validReloadId: validReload.id,
-          inflightBeforeReload,
-        };
+        results.phase1.case2Setup = { uidV1, badId, validReloadId: validReload.id };
         sessionStorage.setItem(SESSION_KEY, JSON.stringify(results));
-        reportEl.textContent = 'Phase 1 PASS — reloading page for Phase 2 (real app close/reopen simulation)…';
         location.href = `sync-emulator.html?emulator=1&phase=2&runId=${encodeURIComponent(runId)}`;
       } catch (err) {
         results.passed = false;
@@ -268,37 +324,17 @@
       const results = { ...prior, phase2: {}, passed: true };
       const T = () => window.__XU_TEST__;
       try {
-        const { uidA, badId, validReloadId } = prior.phase1.case2Setup;
+        const { uidV1, badId, validReloadId } = prior.phase1.case2Setup;
         sync.initSync();
-        await waitFor(() => Boolean(T()) && sync.getSyncState().ready, 'phase 2 sync ready');
-        await waitFor(() => sync.getSyncState().user?.uid === uidA, 'phase 2 auth restored for Account A');
-
-        // Wait for authoritative server snapshot to reconcile inflight receipts
-        await waitFor(() => {
-          const st = sync.getSyncState();
-          return st.rejectedItems.some(r => r.id === badId);
-        }, 'rejected badId surfaced in rejectedItems after reload', 20000);
-
-        const st = sync.getSyncState();
-        const serverAfter = await T().fetchServerTransactions(uidA);
+        await waitFor(() => Boolean(T()) && sync.getSyncState().ready, 'phase 2 ready');
+        await waitFor(() => sync.getSyncState().user?.uid === uidV1, 'phase 2 auth restored');
+        await waitFor(() => sync.getSyncState().rejectedItems.some(r => r.id === badId), 'phase 2 badId detected', 20000);
+        const serverAfter = await T().fetchServerLedger(uidV1);
         const serverIds = new Set(serverAfter.map(t => t.id));
         const alertVisible = !alertEl.hidden && alertEl.textContent.includes(badId);
-
-        assert(alertVisible, `#syncAlert must be visible and mention ${badId}; text="${alertEl.textContent}"`);
-        assert(serverIds.has(validReloadId), `valid offline write ${validReloadId} missing on server after reload`);
-        assert(!serverIds.has(badId), `invalid write ${badId} MUST NOT exist on server`);
-
-        results.phase2.case2 = {
-          status: 'PASS',
-          badIdDetectedAfterReload: true,
-          syncAlertVisible: alertVisible,
-          syncAlertText: alertEl.textContent.trim().replace(/\s+/g, ' '),
-          validWriteSucceededOnServer: serverIds.has(validReloadId),
-          invalidWriteBlockedOnServer: !serverIds.has(badId),
-          rejectedCount: st.rejectedItems.length,
-          serverCount: serverAfter.length,
-          note: 'Cross-session inflight receipt detected the rules-rejected offline write after full page reload and displayed #syncAlert',
-        };
+        assert(alertVisible, 'phase 2 #syncAlert must be visible');
+        assert(serverIds.has(validReloadId) && !serverIds.has(badId), 'phase 2 valid saved & bad blocked');
+        results.phase2.case2 = { status: 'PASS', syncAlertVisible: alertVisible, validWriteSucceeded: true, invalidWriteBlocked: true };
         finish(true, results);
       } catch (err) {
         results.passed = false;

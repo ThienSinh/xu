@@ -8,7 +8,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Xu">
-  <title>Xu · Chi tiêu</title>
+  <title>Xu · Thu chi</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
@@ -26,7 +26,7 @@
         <div class="logo">₫</div>
         <div>
           <div class="hello" id="hello">Xin chào</div>
-          <div class="today-line">Hôm nay <b class="num" id="todayTotal">0₫</b></div>
+          <div class="today-line" id="todayLine">Hôm nay <b class="num" id="todayTotal">0₫</b></div>
         </div>
       </div>
       <div class="top-actions">
@@ -43,19 +43,35 @@
 
     <main id="views">
       <section class="view active" id="view-add">
-        <div class="card month-card">
+        <div class="seg mode-seg" id="entryModeSeg">
+          <span class="seg-thumb" style="transform:translateX(0%)"></span>
+          <button data-m="expense" class="active">Chi</button>
+          <button data-m="income">Thu</button>
+          <button data-m="transfer">⇄ Chuyển ví</button>
+        </div>
+
+        <div class="card month-card compact-card" id="summaryCard">
           <div class="mc-row">
-            <div>
-              <div class="mc-label" id="mcLabel">Đã chi tháng này</div>
-              <div class="mc-total num" id="mcTotal">0₫</div>
-            </div>
-            <div class="ring" id="budgetRing">
-              <svg viewBox="0 0 58 58">
-                <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#ff5caa"/></linearGradient></defs>
-                <circle class="track" cx="29" cy="29" r="24" fill="none" stroke-width="6"/>
-                <circle class="prog" cx="29" cy="29" r="24" fill="none" stroke-width="6" stroke-linecap="round" stroke="url(#ringGrad)" stroke-dasharray="150.8" stroke-dashoffset="150.8"/>
-              </svg>
-              <div class="ring-text num">0%</div>
+            <button type="button" class="wallet-pill" id="entryWalletBtn" aria-label="Chọn ví">
+              <span class="wp-ic" id="entryWalletIc">💵</span>
+              <span class="wp-meta">
+                <span class="wp-name"><span id="entryWalletName">Tiền mặt</span> <span class="chev">▾</span></span>
+                <span class="wp-bal num" id="entryWalletBal">0₫</span>
+              </span>
+            </button>
+            <div class="mc-right">
+              <div class="mc-stats">
+                <div class="mc-line"><span id="mcLabel">Chi T12</span> <b class="num" id="mcTotal">0₫</b></div>
+                <div class="mc-line inc">Thu <b class="num" id="mcIncome">0₫</b></div>
+              </div>
+              <div class="ring ring-sm" id="budgetRing">
+                <svg viewBox="0 0 58 58">
+                  <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#ff5caa"/></linearGradient></defs>
+                  <circle class="track" cx="29" cy="29" r="24" fill="none" stroke-width="6"/>
+                  <circle class="prog" cx="29" cy="29" r="24" fill="none" stroke-width="6" stroke-linecap="round" stroke="url(#ringGrad)" stroke-dasharray="150.8" stroke-dashoffset="150.8"/>
+                </svg>
+                <div class="ring-text num">0%</div>
+              </div>
             </div>
           </div>
           <div class="mc-sub" id="mcSub"></div>
@@ -72,7 +88,49 @@
 
         <div class="quick-row" id="quickRow"></div>
         <div class="cat-grid" id="catGrid"></div>
+
+        <div class="transfer-panel" id="transferPanel" hidden>
+          <div class="tf-box">
+            <div class="tf-row">
+              <span class="tf-lbl">Từ</span>
+              <select class="tf-sel" id="tfFrom" aria-label="Ví nguồn"></select>
+            </div>
+            <button type="button" class="tf-swap" id="tfSwap" aria-label="Đảo ví">⇅</button>
+            <div class="tf-row">
+              <span class="tf-lbl">Đến</span>
+              <select class="tf-sel" id="tfTo" aria-label="Ví đích"></select>
+            </div>
+          </div>
+          <button type="button" class="btn primary tf-submit" id="tfSubmit">⇄ Xác nhận chuyển ví</button>
+          <button type="button" class="tf-hint-btn" id="tfCreateWallet" hidden>+ Tạo thêm ví để chuyển tiền</button>
+        </div>
+
         <div class="keypad" id="keypad"></div>
+      </section>
+
+      <section class="view" id="view-wallets">
+        <div class="card networth-card">
+          <div class="card-title"><span>Tổng tài sản</span><span id="nwWalletCount" class="muted">1 ví</span></div>
+          <div class="nw-big num" id="nwTotal">0₫</div>
+          <div class="nw-row">
+            <div class="nw-chip inc">Thu T<span id="nwMonth1"></span> <b class="num" id="nwIncome">0₫</b></div>
+            <div class="nw-chip exp">Chi T<span id="nwMonth2"></span> <b class="num" id="nwExpense">0₫</b></div>
+          </div>
+          <div class="nw-net">Ròng tháng này: <b class="num" id="nwNet">0₫</b></div>
+        </div>
+
+        <div class="btn-row wallet-actions">
+          <button class="btn primary" id="btnNewWallet">+ Tạo ví mới</button>
+          <button class="btn" id="btnQuickTransfer">⇄ Chuyển ví</button>
+        </div>
+
+        <div class="sec-head">ĐANG HOẠT ĐỘNG (<span id="activeWalletCount">0</span>)</div>
+        <div class="wallet-list" id="activeWalletList"></div>
+
+        <details class="archived-wrap" id="archivedWrap" hidden>
+          <summary>Ví đã lưu trữ (<span id="archivedWalletCount">0</span>)</summary>
+          <div class="wallet-list" id="archivedWalletList"></div>
+        </details>
       </section>
 
       <section class="view" id="view-stats">
@@ -89,7 +147,17 @@
         </div>
         <div class="stack">
           <div class="card hero-stat">
-            <div class="card-title">Tổng chi</div>
+            <div class="cf-grid">
+              <div><div class="cf-lbl">Tổng chi</div><div class="cf-val exp num" id="cfExpense">0₫</div></div>
+              <div><div class="cf-lbl">Tổng thu</div><div class="cf-val inc num" id="cfIncome">0₫</div></div>
+            </div>
+            <div class="cf-net-line">Dòng tiền ròng: <b class="num" id="cfNet">0₫</b> <span class="muted" id="cfTransferNote"></span></div>
+            <div class="seg seg-2" id="statTypeSeg">
+              <span class="seg-thumb" style="transform:translateX(0%)"></span>
+              <button data-t="expense" class="active">Biểu đồ Chi</button>
+              <button data-t="income">Biểu đồ Thu</button>
+            </div>
+            <div class="card-title" id="statTypeTitle">Tổng chi</div>
             <div class="big num" id="statTotal">0₫</div>
             <span class="delta" id="statDelta"></span>
           </div>
@@ -103,7 +171,7 @@
           </div>
           <div class="insights" id="insights"></div>
           <div class="card">
-            <div class="card-title">Nhịp chi tiêu 15 tuần</div>
+            <div class="card-title" id="heatmapTitle">Nhịp chi tiêu 15 tuần</div>
             <div id="heatmap"></div>
           </div>
         </div>
@@ -112,8 +180,10 @@
       <section class="view" id="view-history">
         <div class="search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-          <input id="searchInput" type="search" placeholder="Tìm ghi chú, danh mục, số tiền…" autocomplete="off">
+          <input id="searchInput" type="search" placeholder="Tìm ghi chú, danh mục, ví, số tiền…" autocomplete="off">
         </div>
+        <div class="filter-chips" id="typeFilter"></div>
+        <div class="filter-chips" id="walletFilter"></div>
         <div class="filter-chips" id="catFilter"></div>
         <div id="historyList"></div>
       </section>
@@ -124,6 +194,10 @@
       <button class="tab active" data-tab="add">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
         <span>Ghi</span>
+      </button>
+      <button class="tab" data-tab="wallets">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M16 12.5h.01M3 10h18"/></svg>
+        <span>Ví</span>
       </button>
       <button class="tab" data-tab="stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M6 17v-5M11 17V6M16 17v-8M20 17v-3"/></svg>

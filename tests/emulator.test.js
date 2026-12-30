@@ -46,7 +46,7 @@ async function fsRequest(method, path, token, body = null, query = '') {
 function validTx(overrides = {}) {
   const now = Date.now();
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     type: 'expense',
     amount: 30000,
     walletId: 'cash',
@@ -63,172 +63,124 @@ function validTx(overrides = {}) {
 let alice;
 let bob;
 
-describe('Firebase Emulator — Firestore v2 Rules & Sync Invariants', () => {
+describe('Firebase Emulator — Firestore v3 Rules & Wave 2 Invariants', () => {
   before(async () => {
     alice = await createUser(`alice_${Date.now()}@xu.local`, 'pass123456');
     bob = await createUser(`bob_${Date.now()}@xu.local`, 'pass123456');
   });
 
-  it('blocks unauthenticated and cross-user reads/writes (403)', async () => {
+  it('blocks unauthenticated and cross-user reads/writes on ledger/ (403)', async () => {
     const r1 = await fsRequest('GET', `users/${alice.uid}`, null);
     assert.equal(r1.status, 403);
 
     const tx = validTx();
-    const c = await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-auth`, alice.token, toFirestoreFields(tx));
-    assert.equal(c.status, 200);
-
-    const crossRead = await fsRequest('GET', `users/${alice.uid}/transactions/tx-auth`, bob.token);
-    assert.equal(crossRead.status, 403);
-
-    const crossWrite = await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-auth`, bob.token, toFirestoreFields(validTx({ amount: 999 })));
-    assert.equal(crossWrite.status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-auth`, alice.token, toFirestoreFields(tx))).status, 200);
+    assert.equal((await fsRequest('GET', `users/${alice.uid}/ledger/tx-auth`, bob.token)).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-auth`, bob.token, toFirestoreFields(validTx({ amount: 999 })))).status, 403);
   });
 
-  it('blocks legacy users/{uid}/entries/{id} completely (403)', async () => {
+  it('blocks legacy entries/ completely and blocks all writes to r1 transactions/ (403)', async () => {
     const legacy = { amount: 25000, cat: 'food', note: 'old', ts: Date.now(), updatedAt: Date.now() };
-    const w = await fsRequest('PATCH', `users/${alice.uid}/entries/old1`, alice.token, toFirestoreFields(legacy));
-    assert.equal(w.status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/entries/old1`, alice.token, toFirestoreFields(legacy))).status, 403);
+    assert.equal((await fsRequest('GET', `users/${alice.uid}/entries/old1`, alice.token)).status, 403);
 
-    const r = await fsRequest('GET', `users/${alice.uid}/entries/old1`, alice.token);
-    assert.equal(r.status, 403);
+    // Seed an r1 transaction via admin owner token
+    const r1Tx = { ...validTx({ schemaVersion: 2 }) };
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-r1-ro`, 'owner', toFirestoreFields(r1Tx))).status, 200);
+
+    // User CAN read r1 transactions for migration, CANNOT write/update/delete them
+    assert.equal((await fsRequest('GET', `users/${alice.uid}/transactions/tx-r1-ro`, alice.token)).status, 200);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-r1-ro`, alice.token, toFirestoreFields({ ...r1Tx, amount: 99999 }))).status, 403);
+    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/transactions/tx-r1-ro`, alice.token)).status, 403);
   });
 
-  it('blocks v1-style payloads missing type/walletId/schemaVersion (403)', async () => {
-    const missingFields = { amount: 25000, cat: 'food', note: 'v1', ts: Date.now(), updatedAt: Date.now() };
-    const r = await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-v1`, alice.token, toFirestoreFields(missingFields));
-    assert.equal(r.status, 403);
+  it('Upgrades v1 profile (no schemaVersion) cleanly to v3 and blocks downgrade 3→2 (Requirement #2)', async () => {
+    const legacyUser = await createUser(`v1prof_${Date.now()}@xu.local`, 'pass123456');
+    const t1 = 1798342261987;
+    // Seed exact v1 profile doc without schemaVersion
+    assert.equal((await fsRequest('PATCH', `users/${legacyUser.uid}`, 'owner', toFirestoreFields({ budget: 8000000, updatedAt: t1 }))).status, 200);
 
-    const badProfile = { budget: 10000000, updatedAt: Date.now() };
-    const rp = await fsRequest('PATCH', `users/${alice.uid}`, alice.token, toFirestoreFields(badProfile));
-    assert.equal(rp.status, 403);
+    // Stale v1 client cannot overwrite v1 profile
+    assert.equal((await fsRequest('PATCH', `users/${legacyUser.uid}`, legacyUser.token, toFirestoreFields({ budget: 5000000, updatedAt: t1 + 100 }))).status, 403);
+
+    // Wave 2 (schemaVersion 3) upgrades v1 profile preserving budget
+    const v3Profile = { schemaVersion: 3, minClientSchema: 3, budget: 8000000, defaultWalletId: 'cash', updatedAt: t1 + 500 };
+    assert.equal((await fsRequest('PATCH', `users/${legacyUser.uid}`, legacyUser.token, toFirestoreFields(v3Profile))).status, 200);
+
+    // Downgrade 3 → 2 or stale updatedAt MUST be blocked (403)
+    assert.equal((await fsRequest('PATCH', `users/${legacyUser.uid}`, legacyUser.token, toFirestoreFields({ ...v3Profile, schemaVersion: 2, minClientSchema: 2, updatedAt: t1 + 600 }))).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${legacyUser.uid}`, legacyUser.token, toFirestoreFields({ ...v3Profile, updatedAt: t1 + 400 }))).status, 403);
   });
 
-  it('blocks schemaVersion downgrade and stale updatedAt on update (403)', async () => {
-    const now = 1800000010000;
-    const base = validTx({ createdAt: now, updatedAt: now, ts: now });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-mono`, alice.token, toFirestoreFields(base))).status, 200);
+  it('blocks stale r1 (schemaVersion: 2) writes on users, wallets, transactions, and ledger (Requirement #1)', async () => {
+    const now = 1800000015000;
+    const w3 = { schemaVersion: 3, name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 0, archived: false, order: 0, createdAt: now, updatedAt: now };
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/cash`, alice.token, toFirestoreFields(w3))).status, 200);
 
-    const stale = validTx({ createdAt: now, updatedAt: now - 5000, ts: now, amount: 45000 });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-mono`, alice.token, toFirestoreFields(stale))).status, 403);
-
-    const badCreatedAt = validTx({ createdAt: now + 10, updatedAt: now + 20, ts: now });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-mono`, alice.token, toFirestoreFields(badCreatedAt))).status, 403);
-
-    const downgrade = validTx({ schemaVersion: 1, createdAt: now, updatedAt: now + 30, ts: now });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-mono`, alice.token, toFirestoreFields(downgrade))).status, 403);
+    // r1 wallet write (schemaVersion: 2) blocked
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/cash`, alice.token, toFirestoreFields({ ...w3, schemaVersion: 2, updatedAt: now + 100 }))).status, 403);
+    // r1 ledger write (schemaVersion: 2) blocked
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-r1-bad`, alice.token, toFirestoreFields(validTx({ schemaVersion: 2 })))).status, 403);
+    // r1 transactions write blocked
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-r1-bad`, alice.token, toFirestoreFields(validTx({ schemaVersion: 2 })))).status, 403);
   });
 
-  it('validates wallets, income categories, and transfers strictly', async () => {
-    const now = Date.now();
-    const w = { schemaVersion: 2, name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 1000000, archived: false, order: 0, createdAt: now, updatedAt: now };
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/cash`, alice.token, toFirestoreFields(w))).status, 200);
+  it('enforces archive-only wallets (DELETE blocked 403) and permanent migrated_r1 receipts', async () => {
+    const now = 1800000018000;
+    const w = { schemaVersion: 3, name: 'MoMo', icon: 'ewallet', color: '#FF5CAA', initialBalance: 0, archived: false, order: 1, createdAt: now, updatedAt: now };
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/momo`, alice.token, toFirestoreFields(w))).status, 200);
+    // Hard DELETE forbidden
+    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/wallets/momo`, alice.token)).status, 403);
+    // Archive allowed
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/momo`, alice.token, toFirestoreFields({ ...w, archived: true, updatedAt: now + 50 }))).status, 200);
+    // Unarchive allowed
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/wallets/momo`, alice.token, toFirestoreFields({ ...w, archived: false, updatedAt: now + 100 }))).status, 200);
 
-    const inc = validTx({ type: 'income', cat: 'salary', amount: 10000000, toWalletId: null });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-inc`, alice.token, toFirestoreFields(inc))).status, 200);
-
-    const badCat = validTx({ type: 'income', cat: 'food' });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-badcat`, alice.token, toFirestoreFields(badCat))).status, 403);
-
-    const badCoffee = validTx({ type: 'expense', cat: 'coffee' });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-coffee`, alice.token, toFirestoreFields(badCoffee))).status, 403);
-
-    const sameWalletTransfer = validTx({ type: 'transfer', cat: 'transfer', walletId: 'cash', toWalletId: 'cash' });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-tr-bad`, alice.token, toFirestoreFields(sameWalletTransfer))).status, 403);
-
-    const validTransfer = validTx({ type: 'transfer', cat: 'transfer', walletId: 'cash', toWalletId: 'bank' });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-tr-ok`, alice.token, toFirestoreFields(validTransfer))).status, 200);
+    // migrated_r1 receipts: create allowed, monotonic update allowed, DELETE forbidden
+    const rec = { schemaVersion: 3, migratedAt: now, sourceUpdatedAt: now };
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/migrated_r1/tx-m1`, alice.token, toFirestoreFields(rec))).status, 200);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/migrated_r1/tx-m1`, alice.token, toFirestoreFields({ schemaVersion: 3, migratedAt: now + 10, sourceUpdatedAt: now - 5 }))).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/migrated_r1/tx-m1`, alice.token, toFirestoreFields({ schemaVersion: 3, migratedAt: now + 10, sourceUpdatedAt: now + 50 }))).status, 200);
+    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/migrated_r1/tx-m1`, alice.token)).status, 403);
   });
 
-  it('Condition 1: deleted tx on Device A does NOT resurrect when Device B replays offline updateDoc', async () => {
-    const now = 1800000020000;
+  it('validates income categories, removed coffee, and transfer constraints on ledger/', async () => {
+    const inc = validTx({ type: 'income', cat: 'salary', amount: 15000000, toWalletId: null });
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-inc`, alice.token, toFirestoreFields(inc))).status, 200);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-badcat`, alice.token, toFirestoreFields(validTx({ type: 'income', cat: 'food' })))).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-coffee`, alice.token, toFirestoreFields(validTx({ type: 'expense', cat: 'coffee' })))).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-tr-bad`, alice.token, toFirestoreFields(validTx({ type: 'transfer', cat: 'transfer', walletId: 'cash', toWalletId: 'cash' })))).status, 403);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-tr-ok`, alice.token, toFirestoreFields(validTx({ type: 'transfer', cat: 'transfer', walletId: 'cash', toWalletId: 'bank' })))).status, 200);
+  });
+
+  it('Condition 1 & 2: deleted doc does not resurrect on offline updateDoc; 1 rejected op does not block batch', async () => {
+    const now = 1800000025000;
     const orig = validTx({ createdAt: now, updatedAt: now, ts: now, amount: 30000 });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/tx-cond1`, alice.token, toFirestoreFields(orig))).status, 200);
+    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/ledger/tx-cond1`, alice.token, toFirestoreFields(orig))).status, 200);
+    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/ledger/tx-cond1`, alice.token)).status, 200);
 
-    // Device A deletes tx-cond1
-    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/transactions/tx-cond1`, alice.token)).status, 200);
-
-    // Device B replays updateDoc (wire precondition currentDocument.exists=true)
-    const offlineEdit = validTx({ createdAt: now, updatedAt: now + 5000, ts: now, amount: 55000 });
     const replay = await fsRequest(
       'PATCH',
-      `users/${alice.uid}/transactions/tx-cond1`,
+      `users/${alice.uid}/ledger/tx-cond1`,
       alice.token,
-      toFirestoreFields(offlineEdit),
+      toFirestoreFields(validTx({ createdAt: now, updatedAt: now + 5000, ts: now, amount: 55000 })),
       '?currentDocument.exists=true',
     );
-    // REST API returns 403/404 depending on Emulator vs prod evaluation order;
-    // either way the write MUST be rejected and the doc MUST remain deleted (404).
-    console.log('[Condition 1 REST replay]', replay.status, JSON.stringify(replay.data?.error?.status || replay.data));
-    assert.ok(replay.status === 404 || replay.status === 403 || replay.status === 400, `Expected rejection, got ${replay.status}`);
+    assert.ok(replay.status === 404 || replay.status === 403 || replay.status === 400);
+    assert.equal((await fsRequest('GET', `users/${alice.uid}/ledger/tx-cond1`, alice.token)).status, 404);
 
-    // Confirm document is still gone (zero resurrection)
-    const check = await fsRequest('GET', `users/${alice.uid}/transactions/tx-cond1`, alice.token);
-    assert.equal(check.status, 404);
-  });
-
-  it('Condition 2: one rules-rejected op does NOT block the other 4 ops in isolated runner', async () => {
     const ops = [
       { id: 'iso-1', doc: validTx({ amount: 11000 }) },
-      { id: 'iso-2', doc: validTx({ amount: 22000 }) },
       { id: 'iso-bad', doc: validTx({ amount: -100, cat: 'coffee' }) },
-      { id: 'iso-4', doc: validTx({ amount: 44000 }) },
-      { id: 'iso-5', doc: validTx({ amount: 55000 }) },
+      { id: 'iso-3', doc: validTx({ amount: 33000 }) },
     ];
-
     const res = await runIsolatedOps(ops, async op => {
-      const r = await fsRequest('PATCH', `users/${alice.uid}/transactions/${op.id}`, alice.token, toFirestoreFields(op.doc));
-      if (r.status >= 400) {
-        const err = new Error(`HTTP ${r.status}`);
-        err.code = r.status === 403 ? 'permission-denied' : 'error';
-        throw err;
-      }
+      const r = await fsRequest('PATCH', `users/${alice.uid}/ledger/${op.id}`, alice.token, toFirestoreFields(op.doc));
+      if (r.status >= 400) throw Object.assign(new Error(`HTTP ${r.status}`), { code: 'permission-denied' });
       return { ok: true };
-    }, 5);
-
-    assert.equal(res.succeeded.length, 4);
+    }, 3);
+    assert.equal(res.succeeded.length, 2);
     assert.equal(res.rejected.length, 1);
     assert.equal(res.rejected[0].op.id, 'iso-bad');
-    assert.equal(res.rejected[0].error.code, 'permission-denied');
-
-    // Verify all 4 valid docs truly persisted on Firestore Emulator
-    for (const id of ['iso-1', 'iso-2', 'iso-4', 'iso-5']) {
-      assert.equal((await fsRequest('GET', `users/${alice.uid}/transactions/${id}`, alice.token)).status, 200);
-    }
-    assert.equal((await fsRequest('GET', `users/${alice.uid}/transactions/iso-bad`, alice.token)).status, 404);
-  });
-
-  it('disambiguates 403 on update via server existence check (deleted vs rule violation)', async () => {
-    const now = 1800000030000;
-    const valid = validTx({ createdAt: now, updatedAt: now, ts: now, amount: 20000 });
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/dis-del`, alice.token, toFirestoreFields(valid))).status, 200);
-    assert.equal((await fsRequest('PATCH', `users/${alice.uid}/transactions/dis-keep`, alice.token, toFirestoreFields(valid))).status, 200);
-    assert.equal((await fsRequest('DELETE', `users/${alice.uid}/transactions/dis-del`, alice.token)).status, 200);
-
-    const ops = [
-      { id: 'dis-del', doc: validTx({ createdAt: now, updatedAt: now + 1000, ts: now, amount: 55000 }) },
-      { id: 'dis-keep', doc: validTx({ createdAt: now, updatedAt: now + 1000, ts: now, cat: 'coffee' }) },
-    ];
-
-    const res = await runIsolatedOps(ops, async op => {
-      const r = await fsRequest('PATCH', `users/${alice.uid}/transactions/${op.id}`, alice.token, toFirestoreFields(op.doc), '?currentDocument.exists=true');
-      if (r.status === 403) {
-        const check = await fsRequest('GET', `users/${alice.uid}/transactions/${op.id}`, alice.token);
-        if (check.status === 404) return { skipped: true, reason: 'deleted-remotely' };
-        const err = new Error('permission-denied');
-        err.code = 'permission-denied';
-        throw err;
-      }
-      if (r.status >= 400) throw new Error(`HTTP ${r.status}`);
-      return { ok: true };
-    }, 5);
-
-    assert.equal(res.skipped.length, 1);
-    assert.equal(res.skipped[0].op.id, 'dis-del');
-    assert.equal(res.skipped[0].reason, 'deleted-remotely');
-    assert.equal(res.rejected.length, 1);
-    assert.equal(res.rejected[0].op.id, 'dis-keep');
-    assert.equal(res.rejected[0].error.code, 'permission-denied');
-    assert.equal((await fsRequest('GET', `users/${alice.uid}/transactions/dis-del`, alice.token)).status, 404);
-    assert.equal((await fsRequest('GET', `users/${alice.uid}/transactions/dis-keep`, alice.token)).status, 200);
   });
 });

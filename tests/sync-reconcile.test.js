@@ -5,6 +5,8 @@ import {
   runIsolatedOps,
   upsertInflightReceipt,
   reconcileInflightWithServer,
+  extractSignedInV2UnsyncedOps,
+  planR1CloudMigration,
 } from '../js/domain/ledger.js';
 
 describe('sync fault isolation & offline conflict invariants', () => {
@@ -163,5 +165,86 @@ describe('sync fault isolation & offline conflict invariants', () => {
     assert.deepEqual(remaining.map(r => r.id).sort(), ['cur-sess', 'other-kind', 'other-uid']);
     assert.deepEqual(rejected.map(r => r.id).sort(), ['bad-create', 'bad-update']);
     assert.deepEqual(deletedRemotely.map(r => r.id), ['del-update']);
+  });
+
+  it('Condition 1: signed-in xu.v2 rescue extracts ONLY explicit unsynced queues (never cached xu.v2 txs)', () => {
+    const inflightV2 = [
+      { uid: 'u1', kind: 'tx', id: 'off-create', op: 'create', data: { amount: 40000, cat: 'food', ts: 1000, createdAt: 1000, updatedAt: 1000 } },
+      { uid: 'u1', kind: 'tx', id: 'off-update', op: 'update', data: { amount: 55000, cat: 'food', ts: 1000, createdAt: 1000, updatedAt: 2000 } },
+      { uid: 'u2', kind: 'tx', id: 'other-user-op', op: 'create', data: { amount: 10000, cat: 'food', ts: 1000 } },
+    ];
+    const rejectedV2 = [
+      { id: 'r1-locked-valid', kind: 'tx', op: 'create', code: 'permission-denied', data: { amount: 25000, cat: 'move', ts: 1500, createdAt: 1500, updatedAt: 1500 } },
+      { id: 'corrupt-invalid', kind: 'tx', op: 'create', code: 'permission-denied', data: { amount: -500, cat: 'food', ts: 1500 } },
+    ];
+    const pendingBackupsV2 = {
+      u1: {
+        transactions: [
+          { id: 'deleted-elsewhere-cached', amount: 99000, cat: 'shop', ts: 1000 }, // NOT in inflightIds → MUST NOT rescue!
+          { id: 'off-create', amount: 40000, cat: 'food', ts: 1000 },
+        ],
+      },
+    };
+    const { ops, rescuedRejectedIds } = extractSignedInV2UnsyncedOps('u1', inflightV2, rejectedV2, pendingBackupsV2);
+    assert.deepEqual(ops.map(o => `${o.op}:${o.id}`).sort(), ['create:off-create', 'create:r1-locked-valid', 'update:off-update']);
+    assert.deepEqual(rescuedRejectedIds, ['r1-locked-valid']);
+  });
+
+  it('Condition 2: planR1CloudMigration is idempotent, never resurrects deleted r1 items, and captures rollback writes', () => {
+    const r1Docs = [
+      { id: 'r1-keep', amount: 30000, cat: 'food', ts: 1000, createdAt: 1000, updatedAt: 1000 },
+      { id: 'r1-deleted-in-r2', amount: 50000, cat: 'shop', ts: 1000, createdAt: 1000, updatedAt: 1000 },
+      { id: 'r1-new-in-rollback', amount: 70000, cat: 'move', ts: 2000, createdAt: 2000, updatedAt: 2000 },
+      { id: 'r1-edited-in-rollback', amount: 85000, cat: 'bill', ts: 1000, createdAt: 1000, updatedAt: 3000 },
+      { id: 'r1-del-then-edit-rollback', amount: 95000, cat: 'fun', ts: 1000, createdAt: 1000, updatedAt: 4000 },
+    ];
+    const receipts = new Map([
+      ['r1-keep', { schemaVersion: 3, migratedAt: 1500, sourceUpdatedAt: 1000 }],
+      ['r1-deleted-in-r2', { schemaVersion: 3, migratedAt: 1500, sourceUpdatedAt: 1000 }],
+      ['r1-edited-in-rollback', { schemaVersion: 3, migratedAt: 1500, sourceUpdatedAt: 1000 }],
+      ['r1-del-then-edit-rollback', { schemaVersion: 3, migratedAt: 1500, sourceUpdatedAt: 1000 }],
+    ]);
+    const ledger = new Map([
+      ['r1-keep', { id: 'r1-keep', updatedAt: 1000, createdAt: 1000 }],
+      ['r1-edited-in-rollback', { id: 'r1-edited-in-rollback', updatedAt: 1200, createdAt: 1000 }],
+      // r1-deleted-in-r2 and r1-del-then-edit-rollback are NOT in ledger (deleted in r2)
+    ]);
+
+    const actions = planR1CloudMigration(r1Docs, receipts, ledger, 5000);
+    const byId = Object.fromEntries(actions.map(a => [a.id, a.type]));
+    assert.equal(byId['r1-keep'], undefined); // already migrated → skip
+    assert.equal(byId['r1-deleted-in-r2'], undefined); // tombstone receipt prevents resurrection
+    assert.equal(byId['r1-new-in-rollback'], 'create_with_receipt'); // captured!
+    assert.equal(byId['r1-edited-in-rollback'], 'update_with_receipt'); // updated safely!
+    assert.equal(byId['r1-del-then-edit-rollback'], 'receipt_only'); // NOT resurrected!
+  });
+
+  it('rescues stuck f74fdeb delete ops (code: error TypeError) while ignoring invalid create errors', () => {
+    const rejectedV2 = [
+      {
+        id: 'stuck-del-1',
+        kind: 'tx',
+        op: 'delete',
+        code: 'error',
+        reason: "Cannot read properties of undefined (reading 'type')",
+        at: 2000,
+        data: null,
+      },
+      {
+        id: 'invalid-create-err',
+        kind: 'tx',
+        op: 'create',
+        code: 'error',
+        reason: 'network blip',
+        at: 2100,
+        data: { amount: 15000, cat: 'food', ts: 1000 },
+      },
+    ];
+    const { ops, rescuedRejectedIds } = extractSignedInV2UnsyncedOps('u1', [], rejectedV2, {});
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0].id, 'stuck-del-1');
+    assert.equal(ops[0].op, 'delete');
+    assert.equal(ops[0].rejectedAt, 2000);
+    assert.deepEqual(rescuedRejectedIds, ['stuck-del-1']);
   });
 });

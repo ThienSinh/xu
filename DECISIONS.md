@@ -32,11 +32,25 @@ Các quyết định kỹ thuật đã được Carbon đề xuất và Product 
 - **Lý do:** Đơn giản hơn, ít bug trạng thái kép, chặn tuyệt đối hồi sinh khoản đã xoá và không kẹt batch khi 1 mục lỗi.
 - **Phương án đã loại bỏ:** Duy trì `xu.sync.pending.v2` song song với IndexedDB của Firestore và dùng `writeBatch` nguyên tử cho các thao tác hàng loạt.
 
-## ADR-05: Quy tắc Bất biến Ví & Chuyển ví (`transfer`)
-- **Bối cảnh:** Xóa cứng một ví đã có giao dịch sẽ tạo giao dịch mồ côi làm sai lệch tổng tài sản và báo cáo.
-- **Quyết định:** Cho phép tạo/sửa/xóa nhiều ví tùy ý, nhưng ví có `txCount > 0` **chỉ cho phép lưu trữ (`archived: true`)**, cấm xóa cứng. Chỉ xóa cứng ví có `txCount === 0` và còn ít nhất 1 ví đang hoạt động. Giao dịch `transfer` (`walletId !== toWalletId`) tách riêng khỏi tổng Thu/Chi.
-- **Lý do:** Bảo toàn toàn vẹn sổ cái và phản ánh đúng dòng tiền thực.
-- **Phương án đã loại bỏ:** Xóa cascade giao dịch theo ví hoặc coi chuyển ví là một cặp Thu/Chi.
+## ADR-05: Quy tắc Ví Chỉ Lưu Trữ (Archive-Only) & Chuyển ví (`transfer`)
+- **Bối cảnh:** Khi hai thiết bị hoạt động offline (ví dụ A xoá ví trống trong khi B offline ghi giao dịch vào ví đó), xóa cứng ví gây giao dịch mồ côi và xung đột đồng bộ.
+- **Quyết định (cập nhật Đợt 2):**
+  1. **Chỉ lưu trữ (`archived: true` / khôi phục `archived: false`), CẤM xoá cứng ví** ở cả UI lẫn `firestore.rules` (`allow delete: if false;` trên `wallets/`).
+  2. Mặc định khởi tạo **1 ví duy nhất**: `id: 'cash'` (*Tiền mặt*).
+  3. Nếu 2 máy offline cùng lưu trữ 2 ví cuối cùng khiến không còn ví hoạt động nào, `ensureActiveCashWallet()` tự động khôi phục ví `'cash'` (`archived: false`) cả cục bộ lẫn lên Cloud.
+  4. Giao dịch `transfer` (`walletId !== toWalletId`) tách riêng khỏi tổng Thu/Chi.
+- **Lý do:** Bảo toàn toàn vẹn sổ cái, loại bỏ hoàn toàn xung đột delete-vs-write offline trên ví.
+- **Phương án đã loại bỏ:** Cho phép xoá cứng ví có `txCount === 0`, xoá cascade giao dịch, hoặc coi chuyển ví là cặp Thu/Chi.
+
+## ADR-07: Cô lập Sổ cái Đợt 2 (`ledger/` + `migrated_r1/` + `xu.v3` + `schemaVersion: 3`)
+- **Bối cảnh:** Bản `r1` (`f74fdeb`) coi mọi phần tử trong `users/{uid}/transactions/` là khoản chi và không tự ngắt listener khi `versionBlocked = true`. Nếu Đợt 2 ghi khoản Thu chung vào `transactions/`, máy chưa reload sang `xu-v6` sẽ hiện Thu thành Chi.
+- **Quyết định:**
+  1. Nâng `SCHEMA_VERSION = 3`, `minClientSchema = 3`; chuyển sổ cái Đợt 2 sang `users/{uid}/ledger/{txId}` và `localStorage['xu.v3']`.
+  2. Khóa ghi hoàn toàn `users/{uid}/transactions/` (`allow read; allow write: if false;`).
+  3. Di trú `transactions/ → ledger/` chạy lại an toàn (idempotent) bằng biên lai vĩnh viễn `users/{uid}/migrated_r1/{txId}` (`allow delete: if false;`), **ghi cùng `writeBatch`** với lệnh tạo/sửa `ledger/` (và cả khi xoá khoản gốc `r1` ở `r2`).
+  4. Với tài khoản đã đăng nhập, nâng cấp `xu.v2 → xu.v3` **chỉ cứu thao tác từ hàng đợi chưa gửi** (`inflight.v2`, `rejected.v2` hợp lệ, `pending_backups.v2`), tuyệt đối không diff `xu.v2.transactions` với Cloud để tránh hồi sinh khoản đã xoá.
+- **Lý do:** Chặn tuyệt đối máy `r1` hiển thị sai khoản Thu hoặc ghi đè dữ liệu Đợt 2; bảo đảm không mất khoản offline, không nhân đôi, không hồi sinh khoản đã xoá kể cả khi rollback rồi nâng cấp lại.
+- **Phương án đã loại bỏ:** Ghi chung `transactions/` hoặc dùng cờ cục bộ "copy một lần".
 
 ## ADR-06: Phát hành 3 Đợt Độc lập & Bộ Danh mục Thu Cố định
 - **Bối cảnh:** Gộp sửa lỗi dữ liệu, tính năng Thu/Ví và Redesign UI/UX vào 1 bản cập nhật lớn gây khó review và rủi ro cao.

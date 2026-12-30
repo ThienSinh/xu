@@ -13,6 +13,9 @@ import {
   coalesceOps,
   isDuplicateSubmission,
   computeWalletBalances,
+  computeNetWorth,
+  computeCashflowSummary,
+  ensureActiveCashWallet,
   countWalletTransactions,
 } from '../js/domain/ledger.js';
 
@@ -90,10 +93,11 @@ describe('ledger domain core', () => {
     assert.equal(normalizeTransaction({ amount: -100, ts: 5000 }), null);
   });
 
-  it('produces exact profile doc matching v2 schema', () => {
-    const doc = toProfileDoc({ budget: 10000000, defaultWalletId: 'cash', minClientSchema: 2 });
+  it('produces exact profile doc matching v3 schema', () => {
+    const doc = toProfileDoc({ budget: 10000000, defaultWalletId: 'cash', minClientSchema: 3 });
     assert.deepEqual(Object.keys(doc).sort(), ['budget', 'defaultWalletId', 'minClientSchema', 'schemaVersion', 'updatedAt']);
-    assert.equal(doc.schemaVersion, 2);
+    assert.equal(doc.schemaVersion, 3);
+    assert.equal(doc.minClientSchema, 3);
   });
 
   it('coalesceOps keeps update as update and never upgrades update to create (Condition 1)', () => {
@@ -151,5 +155,71 @@ describe('ledger domain core', () => {
     assert.equal(balances.deleted_wallet, -50000);
     assert.equal(countWalletTransactions('cash', txs), 2);
     assert.equal(countWalletTransactions('bank', txs), 2);
+    assert.equal(computeNetWorth(wallets, txs), 5000000 + 850000 - 50000);
+  });
+
+  it('computes cashflow summary excluding transfers and handles simultaneous type/wallet edits', () => {
+    const txs = [
+      { id: '1', type: 'income', amount: 15000000, walletId: 'bank', toWalletId: null, ts: 1000 },
+      { id: '2', type: 'expense', amount: 300000, walletId: 'cash', toWalletId: null, ts: 1500 },
+      { id: '3', type: 'transfer', amount: 2000000, walletId: 'bank', toWalletId: 'cash', ts: 2000 },
+      { id: '4', type: 'expense', amount: 900000, walletId: 'bank', toWalletId: null, ts: 5000 }, // out of range
+    ];
+    const cf = computeCashflowSummary(txs, 0, 3000);
+    assert.equal(cf.income, 15000000);
+    assert.equal(cf.expense, 300000);
+    assert.equal(cf.net, 14700000);
+    assert.equal(cf.transferTotal, 2000000);
+    assert.equal(cf.transferCount, 1);
+
+    // Edit tx2 simultaneously: expense 300k cash → income 800k bank
+    const edited = txs.map(t => (t.id === '2' ? { ...t, type: 'income', amount: 800000, walletId: 'bank' } : t));
+    const cfAfter = computeCashflowSummary(edited, 0, 3000);
+    assert.equal(cfAfter.income, 15800000);
+    assert.equal(cfAfter.expense, 0);
+    assert.equal(cfAfter.net, 15800000);
+  });
+
+  it('Condition 4: restores default cash wallet when all wallets are archived', () => {
+    const bothArchived = [
+      { ...makeDefaultWallet(1000), archived: true, updatedAt: 1500 },
+      { id: 'bank', name: 'Bank', icon: 'bank', color: '#38BDF8', initialBalance: 0, archived: true, order: 1, createdAt: 1000, updatedAt: 1600 },
+    ];
+    const healed = ensureActiveCashWallet(bothArchived, 2000);
+    assert.equal(healed.createdCash, false);
+    assert.ok(healed.restoredCash);
+    assert.equal(healed.restoredCash.id, 'cash');
+    assert.equal(healed.restoredCash.archived, false);
+    assert.equal(healed.restoredCash.updatedAt, 2000);
+    assert.equal(healed.wallets.filter(w => !w.archived).length, 1);
+
+    // If 'cash' itself is missing and all other wallets archived, recreate 'cash'
+    const onlyBankArchived = [
+      { id: 'bank', name: 'Bank', icon: 'bank', color: '#38BDF8', initialBalance: 0, archived: true, order: 1, createdAt: 1000, updatedAt: 1600 },
+    ];
+    const healed2 = ensureActiveCashWallet(onlyBankArchived, 3000);
+    assert.equal(healed2.createdCash, true);
+    assert.equal(healed2.restoredCash.id, 'cash');
+    assert.equal(healed2.restoredCash.archived, false);
+    assert.equal(healed2.wallets.some(w => w.id === 'cash' && !w.archived), true);
+  });
+
+  it('normalizes v2 JSON backup transactions cleanly to schemaVersion 3', () => {
+    const v2Backup = {
+      app: 'xu',
+      v: 2,
+      schemaVersion: 2,
+      budget: 8000000,
+      defaultWalletId: 'cash',
+      wallets: [{ id: 'cash', schemaVersion: 2, name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 500000, archived: false, order: 0, createdAt: 1000, updatedAt: 1000 }],
+      transactions: [{ id: 'tx-v2-1', schemaVersion: 2, type: 'expense', amount: 45000, walletId: 'cash', toWalletId: null, cat: 'food', note: 'Phở', ts: 2000, createdAt: 2000, updatedAt: 2000 }],
+    };
+    const w3 = normalizeWallet(v2Backup.wallets[0]);
+    const t3 = normalizeTransaction(v2Backup.transactions[0]);
+    assert.equal(w3.schemaVersion, 3);
+    assert.equal(t3.schemaVersion, 3);
+    assert.equal(t3.id, 'tx-v2-1');
+    assert.equal(t3.createdAt, 2000);
+    assert.equal(t3.updatedAt, 2000);
   });
 });

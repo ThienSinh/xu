@@ -2,23 +2,39 @@ import {
   SCHEMA_VERSION,
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
+  TRANSFER_CAT,
+  WALLET_ICONS,
+  WALLET_ICON_META,
+  WALLET_COLORS,
   makeDefaultWallet,
   newId,
   nextTimestamp,
   normalizeWallet,
   normalizeTransaction,
   toProfileDoc,
+  computeWalletBalances,
+  computeNetWorth,
+  countWalletTransactions,
+  ensureActiveCashWallet,
 } from './domain/ledger.js';
 
 export const CATEGORIES = EXPENSE_CATEGORIES;
-export { EXPENSE_CATEGORIES, INCOME_CATEGORIES };
+export {
+  EXPENSE_CATEGORIES,
+  INCOME_CATEGORIES,
+  TRANSFER_CAT,
+  WALLET_ICONS,
+  WALLET_ICON_META,
+  WALLET_COLORS,
+};
 
 const ALL_CAT_MAP = Object.fromEntries(
-  [...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES].map(c => [c.id, c]),
+  [...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES, TRANSFER_CAT].map(c => [c.id, c]),
 );
 export const catById = id => ALL_CAT_MAP[id] || ALL_CAT_MAP.other;
 
-const KEY = 'xu.v2';
+const KEY = 'xu.v3';
+const LEGACY_V2_KEY = 'xu.v2';
 const listeners = new Set();
 let syncHandler = null;
 
@@ -47,6 +63,16 @@ function fresh(now = Date.now()) {
   };
 }
 
+function ensureValidDefaultWallet(out) {
+  const active = out.wallets.filter(w => !w.archived);
+  if (!active.length) return;
+  const cur = out.wallets.find(w => w.id === out.defaultWalletId);
+  if (!cur || cur.archived) {
+    const cash = active.find(w => w.id === 'cash');
+    out.defaultWalletId = cash ? cash.id : active[0].id;
+  }
+}
+
 function normalizeState(s, now = Date.now()) {
   const out = fresh(now);
   if (!s || typeof s !== 'object') return out;
@@ -55,13 +81,18 @@ function normalizeState(s, now = Date.now()) {
   out.budget = Math.max(0, Math.round(Number(s.budget) || 0));
   out.profileUpdatedAt = Number.isFinite(Number(s.profileUpdatedAt)) ? Math.round(Number(s.profileUpdatedAt)) : 0;
 
-  const wallets = (Array.isArray(s.wallets) ? s.wallets : []).map(w => normalizeWallet(w, now)).filter(Boolean);
-  out.wallets = wallets.length ? wallets.sort((a, b) => a.order - b.order) : [makeDefaultWallet(now)];
+  const rawWallets = (Array.isArray(s.wallets) ? s.wallets : []).map(w => normalizeWallet(w, now)).filter(Boolean);
+  const baseWallets = rawWallets.length ? rawWallets : [makeDefaultWallet(now)];
+  const healed = ensureActiveCashWallet(baseWallets, now);
+  out.wallets = healed.wallets.sort((a, b) => a.order - b.order);
 
-  const defaultId = typeof s.defaultWalletId === 'string' && s.defaultWalletId.trim() ? s.defaultWalletId.trim().slice(0, 40) : out.wallets[0].id;
-  out.defaultWalletId = out.wallets.some(w => w.id === defaultId) ? defaultId : out.wallets[0].id;
+  const requestedDefault = typeof s.defaultWalletId === 'string' && s.defaultWalletId.trim()
+    ? s.defaultWalletId.trim().slice(0, 40)
+    : out.wallets[0].id;
+  out.defaultWalletId = requestedDefault;
+  ensureValidDefaultWallet(out);
 
-  // Accept v2 `transactions` or v1 backup `entries` (auto-upgraded cleanly on import)
+  // Accept v3/v2 `transactions` or v1 backup `entries`
   const rawTx = Array.isArray(s.transactions) ? s.transactions : (Array.isArray(s.entries) ? s.entries : []);
   out.transactions = rawTx.map(t => normalizeTransaction(t, now)).filter(Boolean).sort(byTsDesc);
   out.settings = s.settings && typeof s.settings === 'object' ? { ...s.settings } : {};
@@ -70,8 +101,17 @@ function normalizeState(s, now = Date.now()) {
 
 function load() {
   try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) return normalizeState(JSON.parse(raw));
+    const rawV3 = localStorage.getItem(KEY);
+    if (rawV3) return normalizeState(JSON.parse(rawV3));
+    const rawV2 = localStorage.getItem(LEGACY_V2_KEY);
+    if (rawV2) {
+      // Migrate xu.v2 → xu.v3 locally (keep xu.v2 untouched for safety!).
+      // For signed-in accounts, sync.js will NEVER diff xu.v2.transactions against Cloud;
+      // it only rescues explicit unsynced queues (Condition 1).
+      const migrated = normalizeState(JSON.parse(rawV2));
+      try { localStorage.setItem(KEY, JSON.stringify(migrated)); } catch (e) { console.warn('[xu] save v3 migration', e); }
+      return migrated;
+    }
   } catch (e) { console.warn('[xu] load failed', e); }
   return fresh();
 }
@@ -88,9 +128,115 @@ export const getState = () => state;
 export const getEntries = () => state.transactions;
 export const getTransactions = () => state.transactions;
 export const getWallets = () => state.wallets;
+export const getActiveWallets = () => state.wallets.filter(w => !w.archived);
+export const getArchivedWallets = () => state.wallets.filter(w => w.archived);
+export const walletById = id => state.wallets.find(w => w.id === id) || null;
+export const getWalletBalances = () => computeWalletBalances(state.wallets, state.transactions);
+export const getNetWorth = () => computeNetWorth(state.wallets, state.transactions);
+export const getWalletTxCount = id => countWalletTransactions(id, state.transactions);
 export const getSettings = () => state.settings;
 export const getOwnerUid = () => state.ownerUid;
 
+/* =================== Wallet CRUD (Archive-Only — Condition 4) =================== */
+export function addWallet({ name, icon = 'wallet', color = '#38BDF8', initialBalance = 0 }) {
+  const trimmed = String(name || '').trim().slice(0, 40);
+  if (!trimmed) throw new Error('Vui lòng nhập tên ví');
+  const now = Date.now();
+  const maxOrder = state.wallets.reduce((m, w) => Math.max(m, Number(w.order) || 0), 0);
+  const w = normalizeWallet({
+    id: newId(),
+    schemaVersion: SCHEMA_VERSION,
+    name: trimmed,
+    icon,
+    color,
+    initialBalance: Math.round(Number(initialBalance) || 0),
+    archived: false,
+    order: Math.min(1000, maxOrder + 1),
+    createdAt: now,
+    updatedAt: now,
+  }, now);
+  if (!w) throw new Error('Thông tin ví không hợp lệ');
+  state.wallets.push(w);
+  state.wallets.sort((a, b) => a.order - b.order);
+  persist();
+  emitSync({ kind: 'wallet', op: 'create', id: w.id, data: w });
+  return w;
+}
+
+export function updateWallet(id, patch) {
+  const i = state.wallets.findIndex(w => w.id === id);
+  if (i < 0) return null;
+  const prev = state.wallets[i];
+  const updated = normalizeWallet({
+    ...prev,
+    ...patch,
+    id: prev.id,
+    createdAt: prev.createdAt,
+    updatedAt: nextTimestamp(prev.updatedAt),
+  });
+  if (!updated) throw new Error('Thông tin ví không hợp lệ');
+  state.wallets[i] = updated;
+  state.wallets.sort((a, b) => a.order - b.order);
+  ensureValidDefaultWallet(state);
+  persist();
+  emitSync({ kind: 'wallet', op: 'update', id: updated.id, data: updated });
+  return updated;
+}
+
+export function setDefaultWallet(id) {
+  const w = state.wallets.find(x => x.id === id);
+  if (!w || w.archived) throw new Error('Chỉ đặt ví đang hoạt động làm mặc định');
+  if (state.defaultWalletId === id) return;
+  state.defaultWalletId = id;
+  state.profileUpdatedAt = nextTimestamp(state.profileUpdatedAt);
+  persist();
+  emitSync({ kind: 'profile', op: 'upsert', data: toProfileDoc(state) });
+}
+
+export function archiveWallet(id) {
+  const i = state.wallets.findIndex(w => w.id === id);
+  if (i < 0) throw new Error('Không tìm thấy ví');
+  const prev = state.wallets[i];
+  if (prev.archived) return prev;
+  const active = state.wallets.filter(w => !w.archived);
+  if (active.length <= 1) {
+    throw new Error('Phải giữ lại ít nhất 1 ví đang hoạt động');
+  }
+  const updated = {
+    ...prev,
+    schemaVersion: SCHEMA_VERSION,
+    archived: true,
+    updatedAt: nextTimestamp(prev.updatedAt),
+  };
+  state.wallets[i] = updated;
+  const prevDefault = state.defaultWalletId;
+  ensureValidDefaultWallet(state);
+  const changedDefault = state.defaultWalletId !== prevDefault;
+  if (changedDefault) state.profileUpdatedAt = nextTimestamp(state.profileUpdatedAt);
+  persist();
+  emitSync({ kind: 'wallet', op: 'update', id: updated.id, data: updated });
+  if (changedDefault) emitSync({ kind: 'profile', op: 'upsert', data: toProfileDoc(state) });
+  return updated;
+}
+
+export function unarchiveWallet(id) {
+  const i = state.wallets.findIndex(w => w.id === id);
+  if (i < 0) throw new Error('Không tìm thấy ví');
+  const prev = state.wallets[i];
+  if (!prev.archived) return prev;
+  const updated = {
+    ...prev,
+    schemaVersion: SCHEMA_VERSION,
+    archived: false,
+    updatedAt: nextTimestamp(prev.updatedAt),
+  };
+  state.wallets[i] = updated;
+  persist();
+  emitSync({ kind: 'wallet', op: 'update', id: updated.id, data: updated });
+  return updated;
+}
+
+/* =================== Transaction CRUD =================== */
 export function addEntry({ amount, cat, note = '', ts = Date.now(), type = 'expense', walletId, toWalletId = null }) {
   const now = Date.now();
   const tx = normalizeTransaction({
@@ -139,7 +285,7 @@ export function removeEntry(id) {
   if (i < 0) return null;
   const [tx] = state.transactions.splice(i, 1);
   persist();
-  emitSync({ kind: 'tx', op: 'delete', id });
+  emitSync({ kind: 'tx', op: 'delete', id, updatedAt: tx.updatedAt });
   return tx;
 }
 
@@ -151,7 +297,6 @@ export function restoreEntry(e) {
   state.transactions.push(tx);
   state.transactions.sort(byTsDesc);
   persist();
-  // Explicit user undo right after local delete recreates the doc cleanly
   emitSync({ kind: 'tx', op: 'create', id: tx.id, data: tx });
   return tx;
 }
@@ -186,6 +331,7 @@ export function importJSON(text) {
   }
   const prevTxIds = state.transactions.map(t => t.id);
   const prevWalletIds = state.wallets.map(w => w.id);
+  const prevWallets = state.wallets.map(w => ({ ...w }));
   const ownerUid = state.ownerUid;
   const prevProfileUpdatedAt = state.profileUpdatedAt;
   const next = normalizeState(s);
@@ -198,6 +344,7 @@ export function importJSON(text) {
     op: 'replaceAll',
     prevTxIds,
     prevWalletIds,
+    prevWallets,
     state: {
       budget: state.budget,
       defaultWalletId: state.defaultWalletId,
@@ -231,15 +378,15 @@ export function seedDemo(days = 60) {
     ['health', 0.08, 50000, 400000, ['Thuốc', 'Gym']],
     ['other', 0.15, 20000, 200000, ['Quà', 'Linh tinh']],
   ];
-  const push = (amount, cat, note, ts) => {
+  const push = (amount, cat, note, ts, type = 'expense', walletId = state.defaultWalletId || 'cash', toWalletId = null) => {
     if (ts <= Date.now()) {
       const tx = normalizeTransaction({
         id: newId(),
         schemaVersion: SCHEMA_VERSION,
-        type: 'expense',
+        type,
         amount,
-        walletId: state.defaultWalletId || 'cash',
-        toWalletId: null,
+        walletId,
+        toWalletId,
         cat,
         note,
         ts,
@@ -259,6 +406,7 @@ export function seedDemo(days = 60) {
         push(amount, cat, Math.random() < 0.7 ? notes[Math.floor(Math.random() * notes.length)] : '', ts);
       }
     }
+    if (day.getDate() === 1) push(15000000, 'salary', 'Lương tháng', new Date(day.getFullYear(), day.getMonth(), 1, 9, 0).getTime(), 'income');
     if (day.getDate() === 5) push(850000, 'bill', 'Tiền điện', new Date(day.getFullYear(), day.getMonth(), 5, 20, 0).getTime());
     if (day.getDate() === 10) push(250000, 'bill', 'Internet', new Date(day.getFullYear(), day.getMonth(), 10, 9, 30).getTime());
   }
@@ -294,17 +442,23 @@ export function applyRemoteProfile(profile) {
   state.minClientSchema = minClientSchema;
   state.defaultWalletId = defaultWalletId;
   state.profileUpdatedAt = profileUpdatedAt;
+  ensureValidDefaultWallet(state);
   persist();
 }
 
+/**
+ * Apply remote wallets list. If concurrent offline archiving left zero active
+ * wallets (Condition 4), automatically restore default 'cash' wallet and return
+ * `{ restoredCash, createdCash }` so sync.js can persist the recovery to Cloud.
+ */
 export function applyRemoteWallets(wallets) {
   const list = (Array.isArray(wallets) ? wallets : []).map(w => normalizeWallet(w)).filter(Boolean);
-  if (!list.length) return;
-  state.wallets = list.sort((a, b) => a.order - b.order);
-  if (!state.wallets.some(w => w.id === state.defaultWalletId)) {
-    state.defaultWalletId = state.wallets[0].id;
-  }
+  if (!list.length) return { restoredCash: null, createdCash: false };
+  const healed = ensureActiveCashWallet(list);
+  state.wallets = healed.wallets.sort((a, b) => a.order - b.order);
+  ensureValidDefaultWallet(state);
   persist();
+  return { restoredCash: healed.restoredCash, createdCash: healed.createdCash };
 }
 
 export function applyRemoteTransactions(transactions) {

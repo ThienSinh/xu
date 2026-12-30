@@ -22,6 +22,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  writeBatch,
   disableNetwork,
   enableNetwork,
   onSnapshot,
@@ -31,18 +32,25 @@ import * as store from './store.js';
 import {
   SCHEMA_VERSION,
   newId,
+  nextTimestamp,
   coalesceOps,
   toProfileDoc,
   toWalletDoc,
   toTransactionDoc,
+  toMigratedReceiptDoc,
   runIsolatedOps,
   upsertInflightReceipt,
   reconcileInflightWithServer,
+  extractSignedInV2UnsyncedOps,
+  planR1CloudMigration,
 } from './domain/ledger.js';
 
-const REJECTED_KEY = 'xu.sync.rejected.v2';
-const INFLIGHT_KEY = 'xu.sync.inflight.v2';
-const PENDING_BACKUP_KEY = 'xu.sync.pending_backups.v2';
+const REJECTED_KEY = 'xu.sync.rejected.v3';
+const INFLIGHT_KEY = 'xu.sync.inflight.v3';
+const PENDING_BACKUP_KEY = 'xu.sync.pending_backups.v3';
+const LEGACY_V2_REJECTED_KEY = 'xu.sync.rejected.v2';
+const LEGACY_V2_INFLIGHT_KEY = 'xu.sync.inflight.v2';
+const LEGACY_V2_BACKUP_KEY = 'xu.sync.pending_backups.v2';
 const MAX_REJECTED = 50;
 const MAX_INFLIGHT = 50;
 const SESSION_ID = newId();
@@ -117,6 +125,10 @@ let pendingUser = null;
 let pendingConflictCloud = null;
 let lastHandoffError = '';
 let authHydrated = false;
+let r1SourceIds = new Set();
+let migratedR1Ids = new Set();
+let r1MigrationChecked = false;
+let walletAutoHealInFlight = false;
 let bootQueue = [];
 let unsubProfile = null;
 let unsubWallets = null;
@@ -327,14 +339,15 @@ function handleListenerError(err) {
 function docRefFor(uid, kind, id) {
   if (kind === 'profile') return doc(db, 'users', uid);
   if (kind === 'wallet') return doc(db, 'users', uid, 'wallets', id);
-  return doc(db, 'users', uid, 'transactions', id);
+  if (kind === 'migrated_r1') return doc(db, 'users', uid, 'migrated_r1', id);
+  return doc(db, 'users', uid, 'ledger', id);
 }
 
 /**
- * Execute one isolated Firestore operation (Conditions 1 & 2):
+ * Execute one isolated Firestore operation (Conditions 1, 2 & Wave 2):
  * - `create` uses setDoc
  * - `update` uses updateDoc (wire precondition exists=true → never resurrects deleted docs)
- * - `delete` uses deleteDoc
+ * - `delete` on r1-origin tx uses atomic writeBatch(delete ledger + set migrated_r1)
  */
 export async function executeSingleOp(uid, evt) {
   if (!evt || !uid || !db) return { skipped: true };
@@ -348,9 +361,11 @@ export async function executeSingleOp(uid, evt) {
     return { ok: true };
   }
 
-  const payload = evt.raw
-    ? evt.raw
-    : (evt.kind === 'wallet' ? toWalletDoc(evt.data) : toTransactionDoc(evt.data));
+  const payload = evt.op === 'delete'
+    ? null
+    : (evt.raw
+      ? evt.raw
+      : (evt.kind === 'wallet' ? toWalletDoc(evt.data) : toTransactionDoc(evt.data)));
 
   if (evt.op === 'create') {
     trackInflight(uid, evt, payload);
@@ -374,7 +389,7 @@ export async function executeSingleOp(uid, evt) {
         clearInflight(uid, evt.kind, evt.id);
         if (evt.kind === 'tx') {
           store.removeLocalTransactionSilently(evt.id);
-          emitNotice('ℹ️ Khoản chi đã bị xoá trên thiết bị khác nên không khôi phục bản sửa ngoại tuyến.');
+          emitNotice('ℹ️ Khoản này đã bị xoá trên thiết bị khác nên không khôi phục bản sửa ngoại tuyến.');
         }
         return { skipped: true, reason: 'deleted-remotely' };
       }
@@ -384,7 +399,23 @@ export async function executeSingleOp(uid, evt) {
   if (evt.op === 'delete') {
     trackInflight(uid, evt, null);
     try {
-      await deleteDoc(ref);
+      // Condition 2: deleting an r1-origin (or not-yet-checked) tx MUST write
+      // its migrated_r1 receipt atomically in the same writeBatch so it never resurrects.
+      const needsReceipt = evt.kind === 'tx' && !migratedR1Ids.has(evt.id) && (r1SourceIds.has(evt.id) || !r1MigrationChecked);
+      if (needsReceipt) {
+        const receiptRef = doc(db, 'users', uid, 'migrated_r1', evt.id);
+        const receipt = toMigratedReceiptDoc({
+          migratedAt: Date.now(),
+          sourceUpdatedAt: Math.max(Date.now(), Number(evt.updatedAt || 0)),
+        });
+        const batch = writeBatch(db);
+        batch.delete(ref);
+        batch.set(receiptRef, receipt);
+        await batch.commit();
+        migratedR1Ids.add(evt.id);
+      } else {
+        await deleteDoc(ref);
+      }
       clearInflight(uid, evt.kind, evt.id);
       return { ok: true };
     } catch (err) {
@@ -436,9 +467,39 @@ async function handleLocalMutation(evt) {
       const keepTx = new Set((evt.state.transactions || []).map(t => t.id));
       const keepWallets = new Set((evt.state.wallets || []).map(w => w.id));
       const ops = [];
-      for (const id of evt.prevTxIds || []) if (!keepTx.has(id)) ops.push({ kind: 'tx', op: 'delete', id });
-      for (const id of evt.prevWalletIds || []) if (!keepWallets.has(id)) ops.push({ kind: 'wallet', op: 'delete', id });
-      for (const w of evt.state.wallets || []) ops.push({ kind: 'wallet', op: 'create', id: w.id, data: w });
+      let cloudWalletsById = new Map();
+      try {
+        const ws = await getDocsFromServer(collection(db, 'users', uid, 'wallets'));
+        cloudWalletsById = new Map(ws.docs.map(d => [d.id, { id: d.id, ...d.data() }]));
+      } catch { /* fallback to local prevWallets when offline */ }
+
+      for (const id of evt.prevTxIds || []) {
+        if (!keepTx.has(id)) ops.push({ kind: 'tx', op: 'delete', id });
+      }
+      // Archive-only wallets: never hard-delete wallets; preserve immutable createdAt on update
+      for (const w of evt.state.wallets || []) {
+        const remote = cloudWalletsById.get(w.id);
+        if (remote) {
+          ops.push({
+            kind: 'wallet',
+            op: 'update',
+            id: w.id,
+            data: { ...w, createdAt: remote.createdAt, updatedAt: nextTimestamp(remote.updatedAt, w.updatedAt) },
+          });
+        } else {
+          ops.push({ kind: 'wallet', op: 'create', id: w.id, data: w });
+        }
+      }
+      for (const [id, remote] of cloudWalletsById.entries()) {
+        if (!keepWallets.has(id) && !remote.archived) {
+          ops.push({
+            kind: 'wallet',
+            op: 'update',
+            id,
+            data: { ...remote, schemaVersion: SCHEMA_VERSION, archived: true, updatedAt: nextTimestamp(remote.updatedAt) },
+          });
+        }
+      }
       for (const t of evt.state.transactions || []) ops.push({ kind: 'tx', op: 'create', id: t.id, data: t });
       ops.push({ kind: 'profile', op: 'upsert', data: evt.state });
       await runIsolatedAndReport(uid, ops);
@@ -469,7 +530,7 @@ function attachRealtimeListeners(uid) {
   detachListeners();
   const profileRef = doc(db, 'users', uid);
   const walletsCol = collection(db, 'users', uid, 'wallets');
-  const txCol = collection(db, 'users', uid, 'transactions');
+  const txCol = collection(db, 'users', uid, 'ledger');
 
   let pendingProfile = false;
   let pendingWallets = false;
@@ -517,7 +578,28 @@ function attachRealtimeListeners(uid) {
     snap => {
       pendingWallets = snap.metadata.hasPendingWrites;
       const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      if (list.length) store.applyRemoteWallets(list);
+      if (list.length) {
+        const { restoredCash, createdCash } = store.applyRemoteWallets(list);
+        // Condition 4: if concurrent offline archiving left zero active wallets,
+        // persist restored 'cash' wallet and defaultWalletId='cash' back to Cloud.
+        if (
+          restoredCash &&
+          !snap.metadata.fromCache &&
+          !snap.metadata.hasPendingWrites &&
+          !syncState.versionBlocked &&
+          !walletAutoHealInFlight
+        ) {
+          walletAutoHealInFlight = true;
+          const healOps = [
+            { kind: 'wallet', op: createdCash ? 'create' : 'update', id: restoredCash.id, data: restoredCash },
+            { kind: 'profile', op: 'upsert', data: { ...store.getState(), defaultWalletId: restoredCash.id } },
+          ];
+          runIsolatedAndReport(uid, healOps).finally(() => {
+            walletAutoHealInFlight = false;
+          });
+          emitNotice('ℹ️ Không còn ví nào đang hoạt động — hệ thống đã tự khôi phục ví Tiền mặt.');
+        }
+      }
       if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
         reconcileCollectionInflight(uid, 'wallet', new Map(list.map(w => [w.id, w])));
       }
@@ -544,22 +626,185 @@ function attachRealtimeListeners(uid) {
   );
 }
 
-async function ensureBrandNewAccountDocs(uid) {
+async function ensureAccountDocsV3(uid) {
   try {
     const profileRef = doc(db, 'users', uid);
-    const snap = await getDocFromServer(profileRef);
-    if (!snap.exists() || !(Number(snap.data()?.schemaVersion) >= SCHEMA_VERSION)) {
+    const walletsCol = collection(db, 'users', uid, 'wallets');
+    const [profileSnap, walletSnap] = await Promise.all([
+      getDocFromServer(profileRef),
+      getDocsFromServer(walletsCol),
+    ]);
+    const ops = [];
+
+    if (!profileSnap.exists() || !(Number(profileSnap.data()?.schemaVersion) >= SCHEMA_VERSION)) {
+      // Preserve existing cloud budget & defaultWalletId when upgrading from v1/v2!
+      const remote = profileSnap.exists() ? profileSnap.data() : null;
       const s = store.getState();
-      const ops = [
-        ...s.wallets.map(w => ({ kind: 'wallet', op: 'create', id: w.id, data: w })),
-        { kind: 'profile', op: 'upsert', data: s },
-      ];
-      await runIsolatedAndReport(uid, ops);
+      const mergedProfile = {
+        budget: remote ? Math.max(0, Math.round(Number(remote.budget) || 0)) : s.budget,
+        defaultWalletId: (remote && typeof remote.defaultWalletId === 'string' && remote.defaultWalletId)
+          ? remote.defaultWalletId
+          : (s.defaultWalletId || 'cash'),
+        minClientSchema: SCHEMA_VERSION,
+        profileUpdatedAt: nextTimestamp(remote?.updatedAt || s.profileUpdatedAt || 0),
+      };
+      if (remote) {
+        store.applyRemoteProfile({
+          budget: mergedProfile.budget,
+          defaultWalletId: mergedProfile.defaultWalletId,
+          minClientSchema: SCHEMA_VERSION,
+          updatedAt: mergedProfile.profileUpdatedAt,
+        });
+      }
+      ops.push({ kind: 'profile', op: 'upsert', data: mergedProfile });
     }
+
+    if (walletSnap.empty) {
+      for (const w of store.getWallets()) {
+        ops.push({ kind: 'wallet', op: 'create', id: w.id, data: w });
+      }
+    } else {
+      for (const d of walletSnap.docs) {
+        const w = d.data();
+        if (!(Number(w.schemaVersion) >= SCHEMA_VERSION)) {
+          ops.push({
+            kind: 'wallet',
+            op: 'update',
+            id: d.id,
+            data: {
+              ...w,
+              id: d.id,
+              schemaVersion: SCHEMA_VERSION,
+              updatedAt: nextTimestamp(w.updatedAt || 0),
+            },
+          });
+        }
+      }
+    }
+
+    if (ops.length) await runIsolatedAndReport(uid, ops);
   } catch (err) {
-    // Offline on clean login is safe: attachRealtimeListeners will hydrate from cache
-    console.warn('[xu] skipped brand-new account check (offline?)', err);
+    console.warn('[xu] skipped v3 account upgrade check (offline?)', err);
   }
+}
+
+/**
+ * Condition 2: Idempotent Cloud migration users/{uid}/transactions → users/{uid}/ledger
+ * paired atomically via writeBatch with permanent migrated_r1 receipts.
+ */
+async function syncR1Migration(uid, epoch) {
+  if (!uid || !db) return { migrated: 0, updated: 0, receiptOnly: 0, failed: 0 };
+  try {
+    const [r1Snap, migratedSnap, ledgerSnap] = await Promise.all([
+      getDocsFromServer(collection(db, 'users', uid, 'transactions')),
+      getDocsFromServer(collection(db, 'users', uid, 'migrated_r1')),
+      getDocsFromServer(collection(db, 'users', uid, 'ledger')),
+    ]);
+    if (epoch !== authEpoch) return { migrated: 0, updated: 0, receiptOnly: 0, failed: 0 };
+
+    const r1Docs = r1Snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const migratedMap = new Map(migratedSnap.docs.map(d => [d.id, d.data()]));
+    const ledgerMap = new Map(ledgerSnap.docs.map(d => [d.id, d.data()]));
+    r1SourceIds = new Set(r1Docs.map(d => d.id));
+    migratedR1Ids = new Set(migratedMap.keys());
+    r1MigrationChecked = true;
+
+    const actions = planR1CloudMigration(r1Docs, migratedMap, ledgerMap);
+    if (!actions.length) return { migrated: 0, updated: 0, receiptOnly: 0, failed: 0 };
+
+    let migrated = 0;
+    let updated = 0;
+    let receiptOnly = 0;
+    const res = await runIsolatedOps(actions, async a => {
+      const ledgerRef = doc(db, 'users', uid, 'ledger', a.id);
+      const receiptRef = doc(db, 'users', uid, 'migrated_r1', a.id);
+      const receiptPayload = toMigratedReceiptDoc(a.receipt);
+      if (a.type === 'create_with_receipt') {
+        const batch = writeBatch(db);
+        batch.set(ledgerRef, toTransactionDoc(a.tx));
+        batch.set(receiptRef, receiptPayload);
+        await batch.commit();
+        migratedR1Ids.add(a.id);
+        migrated++;
+      } else if (a.type === 'update_with_receipt') {
+        const batch = writeBatch(db);
+        batch.update(ledgerRef, toTransactionDoc(a.tx));
+        batch.set(receiptRef, receiptPayload);
+        await batch.commit();
+        migratedR1Ids.add(a.id);
+        updated++;
+      } else if (a.type === 'receipt_only') {
+        await setDoc(receiptRef, receiptPayload);
+        migratedR1Ids.add(a.id);
+        receiptOnly++;
+      }
+      return { ok: true };
+    }, 10);
+
+    for (const item of res.rejected) {
+      console.error('[xu] r1 migration action failed', item.op, item.error);
+      recordRejected({ kind: 'tx', op: item.op.type, id: item.op.id, data: item.op.tx }, item.error);
+    }
+    return { migrated, updated, receiptOnly, failed: res.rejected.length };
+  } catch (err) {
+    console.warn('[xu] skipped r1->ledger migration (offline?)', err);
+    return { migrated: 0, updated: 0, receiptOnly: 0, failed: 0, offline: true };
+  }
+}
+
+/**
+ * Condition 1: Rescue unsynced r1 ops strictly from explicit local queues
+ * (inflight.v2 / rejected.v2 / pending_backups.v2). NEVER diffs xu.v2.transactions!
+ */
+async function rescueV2QueuesForUid(uid, epoch) {
+  if (!uid || !db) return { rescued: 0 };
+  const inflightV2 = loadJSON(LEGACY_V2_INFLIGHT_KEY, []);
+  const rejectedV2 = loadJSON(LEGACY_V2_REJECTED_KEY, []);
+  const backupsV2 = loadJSON(LEGACY_V2_BACKUP_KEY, {});
+
+  const { ops, rescuedRejectedIds } = extractSignedInV2UnsyncedOps(uid, inflightV2, rejectedV2, backupsV2);
+  if (!ops.length) return { rescued: 0 };
+
+  // Filter out stuck r1 deletes if the doc was subsequently undone/edited on Cloud
+  const opsToRun = [];
+  for (const op of ops) {
+    if (op.op === 'delete' && op.rejectedAt > 0 && navigator.onLine) {
+      try {
+        const snap = await getDocFromServer(doc(db, 'users', uid, 'ledger', op.id));
+        if (snap.exists() && Number(snap.data()?.updatedAt || 0) > op.rejectedAt) {
+          continue; // User undid or edited the item after the failed delete → preserve it!
+        }
+      } catch { /* proceed with delete op when existence check is unavailable */ }
+    }
+    opsToRun.push(op);
+  }
+
+  const res = opsToRun.length ? await runIsolatedAndReport(uid, opsToRun) : { succeeded: [] };
+  if (epoch !== authEpoch) return { rescued: res.succeeded.length };
+
+  // Remove only processed uid records from legacy v2 queues
+  const remainingInflight = (Array.isArray(inflightV2) ? inflightV2 : []).filter(r => !r || r.uid !== uid);
+  saveJSON(LEGACY_V2_INFLIGHT_KEY, remainingInflight, 'legacy inflight v2');
+
+  if (rescuedRejectedIds.length) {
+    const rescuedSet = new Set(rescuedRejectedIds);
+    const remainingRejected = (Array.isArray(rejectedV2) ? rejectedV2 : []).filter(r => !r || !rescuedSet.has(r.id));
+    saveJSON(LEGACY_V2_REJECTED_KEY, remainingRejected, 'legacy rejected v2');
+  }
+
+  if (backupsV2 && typeof backupsV2 === 'object' && uid in backupsV2) {
+    delete backupsV2[uid];
+    saveJSON(LEGACY_V2_BACKUP_KEY, backupsV2, 'legacy backups v2');
+  }
+  return { rescued: res.succeeded.length };
+}
+
+async function runAccountUpgradePipeline(uid, epoch) {
+  await ensureAccountDocsV3(uid);
+  if (epoch !== authEpoch) return;
+  await syncR1Migration(uid, epoch);
+  if (epoch !== authEpoch) return;
+  await rescueV2QueuesForUid(uid, epoch);
 }
 
 async function uploadGuestWorkspaceAndAttach(user, epoch, cloudMeta = {}) {
@@ -603,7 +848,7 @@ async function attemptGuestHandoff(user, epoch, allowRetry = false) {
   const uid = user.uid;
   const profileRef = doc(db, 'users', uid);
   const walletCol = collection(db, 'users', uid, 'wallets');
-  const txCol = collection(db, 'users', uid, 'transactions');
+  const txCol = collection(db, 'users', uid, 'ledger');
 
   try {
     // Always verify against server (never trust empty cache snapshot when deciding merge vs prompt)
@@ -700,6 +945,10 @@ function handleAuthChange(user) {
   detachListeners();
   pendingUser = user || null;
   pendingConflictCloud = null;
+  r1SourceIds = new Set();
+  migratedR1Ids = new Set();
+  r1MigrationChecked = false;
+  walletAutoHealInFlight = false;
 
   if (!user) {
     currentUid = null;
@@ -734,10 +983,13 @@ function handleAuthChange(user) {
   const localOwner = store.getOwnerUid();
   if (localOwner === user.uid) {
     // Same account reload: rely on Firestore's native IndexedDB queue + flush bootQueue
+    // + run idempotent v3 upgrade / r1->ledger migration / v2 queue rescue.
     currentUid = user.uid;
-    flushBootQueue(user.uid).then(() => {
-      if (epoch === authEpoch) attachRealtimeListeners(user.uid);
-    });
+    flushBootQueue(user.uid)
+      .then(() => runAccountUpgradePipeline(user.uid, epoch))
+      .finally(() => {
+        if (epoch === authEpoch) attachRealtimeListeners(user.uid);
+      });
     return;
   }
 
@@ -755,7 +1007,7 @@ function handleAuthChange(user) {
   }
   store.setOwnerUid(user.uid);
   currentUid = user.uid;
-  ensureBrandNewAccountDocs(user.uid).finally(() => {
+  runAccountUpgradePipeline(user.uid, epoch).finally(() => {
     if (epoch === authEpoch) attachRealtimeListeners(user.uid);
   });
 }
@@ -840,9 +1092,13 @@ export async function signOutGoogle({ force = false } = {}) {
   }
   if (force && currentUid && hasUnsyncedWrites()) {
     const backups = loadPendingBackups();
+    const ops = inflightOps
+      .filter(r => r.uid === currentUid && r.kind === 'tx')
+      .map(r => ({ kind: 'tx', op: r.op, id: r.id, data: r.data, updatedAt: r.updatedAt }));
     backups[currentUid] = {
       uid: currentUid,
       savedAt: Date.now(),
+      ops,
       transactions: store.getTransactions(),
       wallets: store.getWallets(),
     };
@@ -852,6 +1108,10 @@ export async function signOutGoogle({ force = false } = {}) {
   currentUid = null;
   pendingUser = null;
   pendingConflictCloud = null;
+  r1SourceIds = new Set();
+  migratedR1Ids = new Set();
+  r1MigrationChecked = false;
+  walletAutoHealInFlight = false;
   bootQueue = [];
   store.resetToGuestWorkspace();
   await signOut(auth);
@@ -880,7 +1140,16 @@ function exposeTestHook() {
     addEntry: store.addEntry,
     updateEntry: store.updateEntry,
     removeEntry: store.removeEntry,
+    addWallet: store.addWallet,
+    updateWallet: store.updateWallet,
+    archiveWallet: store.archiveWallet,
+    unarchiveWallet: store.unarchiveWallet,
+    setDefaultWallet: store.setDefaultWallet,
+    importJSON: store.importJSON,
+    exportJSON: store.exportJSON,
     resetToGuestWorkspace: store.resetToGuestWorkspace,
+    runR1MigrationNow: () => syncR1Migration(currentUid, authEpoch),
+    rescueV2QueuesNow: () => rescueV2QueuesForUid(currentUid, authEpoch),
     async runIsolatedRawOps(ops) {
       if (!currentUid) throw new Error('Not signed in');
       return runIsolatedAndReport(currentUid, ops);
@@ -896,13 +1165,39 @@ function exposeTestHook() {
       inflightOps = [];
       bootQueue = [];
       syncState.rejectedItems = [];
+      r1SourceIds = new Set();
+      migratedR1Ids = new Set();
+      r1MigrationChecked = false;
       localStorage.removeItem(INFLIGHT_KEY);
       localStorage.removeItem(REJECTED_KEY);
       localStorage.removeItem(PENDING_BACKUP_KEY);
+      localStorage.removeItem(LEGACY_V2_INFLIGHT_KEY);
+      localStorage.removeItem(LEGACY_V2_REJECTED_KEY);
+      localStorage.removeItem(LEGACY_V2_BACKUP_KEY);
     },
     getInflightOps: () => [...inflightOps],
     getLastHandoffError: () => lastHandoffError,
     async fetchServerTransactions(uid) {
+      const snap = await getDocsFromServer(collection(db, 'users', uid, 'ledger'));
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+    async fetchServerLedger(uid) {
+      const snap = await getDocsFromServer(collection(db, 'users', uid, 'ledger'));
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+    async fetchServerWallets(uid) {
+      const snap = await getDocsFromServer(collection(db, 'users', uid, 'wallets'));
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+    async fetchServerProfile(uid) {
+      const snap = await getDocFromServer(doc(db, 'users', uid));
+      return snap.exists() ? snap.data() : null;
+    },
+    async fetchServerMigratedR1(uid) {
+      const snap = await getDocsFromServer(collection(db, 'users', uid, 'migrated_r1'));
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    },
+    async fetchServerR1Transactions(uid) {
       const snap = await getDocsFromServer(collection(db, 'users', uid, 'transactions'));
       return snap.docs.map(d => ({ id: d.id, ...d.data() }));
     },

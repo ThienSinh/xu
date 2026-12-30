@@ -4,55 +4,38 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ===============================================================
-    // Assumed Data Model — Xu Schema v2.0
+    // Assumed Data Model — Xu Schema v3.0 (Wave 2: Income, Multi-Wallet, Transfer)
     // ===============================================================
     //
     // Personal income/expense & multi-wallet tracker "Xu".
     // No PII (email, displayName, photoURL) is stored in Firestore; it lives
     // solely in Firebase Auth. All ownership is scoped by the {userId} path.
     // Legacy collection users/{userId}/entries/{entryId} is DENIED by default.
+    // Wave 1 collection users/{userId}/transactions/{txId} is READ-ONLY so
+    // stale r1 clients cannot write/overwrite data while r2 migrates into ledger/.
     //
     // Collection: users
     // Document ID: {userId} (Firebase Auth UID)
-    // Access: Owner-only (read, create, update, delete)
-    // Fields (strict schema - required & ONLY allowed):
-    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
-    //   - minClientSchema: int (>= 2) - runtime version fence
-    //   - budget: number (0..1000000000000) - monthly expense budget in VND
+    // Fields (strict schema):
+    //   - schemaVersion: int (== 3 on write; upgrades from v1/v2 allowed)
+    //   - minClientSchema: int (>= 3)
+    //   - budget: number (0..1000000000000)
     //   - defaultWalletId: string (1..40 chars)
-    //   - updatedAt: number (1..8640000000000000) - monotonic Lamport epoch-ms
+    //   - updatedAt: number (monotonic epoch-ms)
     //
-    // Subcollection: users/{userId}/wallets
-    // Document ID: {walletId} (client-generated ID, e.g. 'cash' or UUID)
-    // Access: Owner-only (read, create, update, delete)
-    // Note: Parent users/{userId} doc is NOT required to exist (offline-first).
-    // Fields (strict schema - required & ONLY allowed):
-    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
-    //   - name: string (1..40 chars)
-    //   - icon: string (enum: cash|bank|card|ewallet|piggy|vault|wallet)
-    //   - color: string (^#[0-9A-Fa-f]{6}$)
-    //   - initialBalance: int (-1000000000000..1000000000000)
-    //   - archived: bool
-    //   - order: number (0..1000)
-    //   - createdAt: number (1..8640000000000000, immutable on update)
-    //   - updatedAt: number (1..8640000000000000, monotonic on update)
+    // Subcollection: users/{userId}/wallets/{walletId}
+    // Archive-only: DELETE is DENIED (allow delete: if false;) to prevent
+    // orphan transactions when offline devices write to an archived wallet.
     //
-    // Subcollection: users/{userId}/transactions
-    // Document ID: {txId} (client-generated UUID)
-    // Access: Owner-only (read, create, update, delete)
-    // Note: Parent users/{userId} and wallet doc are NOT required to exist
-    //       so offline-first writes succeed without cross-doc race failures.
-    // Fields (strict schema - required & ONLY allowed):
-    //   - schemaVersion: int (== 2 on create; non-downgrading on update)
-    //   - type: string (enum: expense|income|transfer)
-    //   - amount: int (1..99999999999)
-    //   - walletId: string (1..40 chars)
-    //   - toWalletId: null (expense/income) | string 1..40 != walletId (transfer)
-    //   - cat: string (matched to type: 7 expense / 6 income / 'transfer')
-    //   - note: string (0..60 chars)
-    //   - ts: number (1..8640000000000000)
-    //   - createdAt: number (1..8640000000000000, immutable on update)
-    //   - updatedAt: number (1..8640000000000000, monotonic on update)
+    // Subcollection: users/{userId}/ledger/{txId}
+    // Unified Wave 2 ledger (expense / income / transfer) with schemaVersion == 3.
+    //
+    // Subcollection: users/{userId}/migrated_r1/{txId}
+    // Permanent idempotent migration/tombstone receipts for r1 transactions/.
+    // DELETE is DENIED (allow delete: if false;) so deleted r1 docs never resurrect.
+    //
+    // Subcollection: users/{userId}/transactions/{txId} (legacy r1)
+    // READ-ONLY (allow write: if false;).
     //
     // ===============================================================
 
@@ -109,9 +92,9 @@ service cloud.firestore {
       ];
       return hasExactFields(data, fields) &&
         data.schemaVersion is int &&
-        data.schemaVersion == 2 &&
+        data.schemaVersion == 3 &&
         data.minClientSchema is int &&
-        data.minClientSchema >= 2 &&
+        data.minClientSchema >= 3 &&
         data.budget is number &&
         data.budget >= 0 &&
         data.budget <= 1000000000000 &&
@@ -136,7 +119,7 @@ service cloud.firestore {
       ];
       return hasExactFields(data, fields) &&
         data.schemaVersion is int &&
-        data.schemaVersion == 2 &&
+        data.schemaVersion == 3 &&
         data.name is string &&
         data.name.size() >= 1 &&
         data.name.size() <= 40 &&
@@ -194,7 +177,7 @@ service cloud.firestore {
       ];
       return hasExactFields(data, fields) &&
         data.schemaVersion is int &&
-        data.schemaVersion == 2 &&
+        data.schemaVersion == 3 &&
         data.type is string &&
         data.type in ['expense', 'income', 'transfer'] &&
         data.amount is int &&
@@ -207,6 +190,15 @@ service cloud.firestore {
         isValidEpochMs(data.ts) &&
         isValidEpochMs(data.createdAt) &&
         isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidMigratedReceipt(data) {
+      let fields = ['schemaVersion', 'migratedAt', 'sourceUpdatedAt'];
+      return hasExactFields(data, fields) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 3 &&
+        isValidEpochMs(data.migratedAt) &&
+        isValidEpochMs(data.sourceUpdatedAt);
     }
 
     // ===============================================================
@@ -228,7 +220,7 @@ service cloud.firestore {
         isMonotonicUpdate();
       allow delete: if isOwner(userId);
 
-      // User wallets (parent profile doc NOT required for offline-first writes)
+      // User wallets — archive-only (hard DELETE is forbidden to prevent orphans)
       match /wallets/{walletId} {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId) && isValidWallet(request.resource.data);
@@ -237,11 +229,11 @@ service cloud.firestore {
           isCreatedAtUnchanged() &&
           isNonDowngrading() &&
           isMonotonicUpdate();
-        allow delete: if isOwner(userId);
+        allow delete: if false;
       }
 
-      // User transactions ledger (expense / income / transfer)
-      match /transactions/{txId} {
+      // Unified Wave 2 ledger (expense / income / transfer, schemaVersion == 3)
+      match /ledger/{txId} {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId) && isValidTransaction(request.resource.data);
         allow update: if isOwner(userId) &&
@@ -250,6 +242,23 @@ service cloud.firestore {
           isNonDowngrading() &&
           isMonotonicUpdate();
         allow delete: if isOwner(userId);
+      }
+
+      // Permanent r1 -> r2 migration & tombstone receipts (DELETE forbidden)
+      match /migrated_r1/{txId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidMigratedReceipt(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidMigratedReceipt(request.resource.data) &&
+          isNonDowngrading() &&
+          request.resource.data.sourceUpdatedAt >= resource.data.sourceUpdatedAt;
+        allow delete: if false;
+      }
+
+      // Legacy r1 collection: READ-ONLY for idempotent migration; blocks stale r1 writes
+      match /transactions/{txId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
       }
     }
   }

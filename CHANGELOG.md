@@ -2,6 +2,20 @@
 
 Mọi thay đổi đáng chú ý của dự án được ghi lại theo trình tự thời gian mới nhất ở trên.
 
+## [2.0.0-r2] — 2026-12-30 (Deployed)
+### Added
+- Chức năng **Thu** (6 danh mục cố định), **Đa ví** (mặc định 1 ví `cash` *Tiền mặt*, chỉ lưu trữ — cấm xoá cứng) và **Chuyển ví** (`transfer`, tách riêng khỏi Thu/Chi).
+- Collection Firestore mới `users/{uid}/ledger/{txId}` (`schemaVersion: 3`) và biên lai di trú vĩnh viễn `users/{uid}/migrated_r1/{txId}` (atomic `writeBatch` khi di trú và khi xoá khoản gốc `r1` ở `r2`).
+- Tự cứu khoản `r1` chưa đồng bộ chỉ từ hàng đợi (`inflight.v2`, `rejected.v2` hợp lệ, `pending_backups.v2`) — không diff `xu.v2.transactions` với Cloud.
+- Tự khôi phục ví `cash` (`ensureActiveCashWallet`) khi hai máy offline cùng lưu trữ hai ví cuối cùng.
+- Thanh 4 tab (`Ghi`, `Ví`, `Thống kê`, `Lịch sử`), chuyển nhanh `Chi | Thu | ⇄ Chuyển ví`, chọn ví nhanh, bố cục màn `Ghi` gọn không cuộn trên `430×932` PWA (`--sat: 59px; --sab: 34px`).
+- Hướng dẫn rollback Đợt 2 → `f74fdeb` trong `ROLLBACK.md` (quyền Admin hạ `schemaVersion` cho `users` & `wallets`, lưu ý khoản xoá lúc rollback, khoản Chi Đợt 2 không hiện trên `r1`, và cảnh báo lỗi xoá quay lại trên `f74fdeb`).
+### Fixed
+- Sửa lỗi `executeSingleOp()` (có sẵn từ `f74fdeb`) gọi `toTransactionDoc(evt.data)` trước nhánh `delete` gây `TypeError`.
+- Bổ sung cứu các lệnh xoá bị kẹt từ `f74fdeb` trong `xu.sync.rejected.v2` (`code: 'error'`, giữ nguyên khoản đã được Hoàn tác/sửa lại sau thời điểm lỗi xoá).
+### Changed
+- Nâng `SCHEMA_VERSION` / `minClientSchema` lên `3`; `localStorage` sang `xu.v3`; `sw.js` sang `xu-v6`; `users/{uid}/transactions/` chuyển sang chỉ đọc (`allow write: if false;`), `wallets/` và `migrated_r1/` cấm `DELETE`.
+
 ## [2.0.0-r1] — 2026-12-30 (Deployed)
 ### Added
 - Module nghiệp vụ thuần `js/domain/ledger.js` (Schema v2, Lamport `nextTimestamp`, `coalesceOps`, `isDuplicateSubmission`, `computeWalletBalances`, `runIsolatedOps`, `upsertInflightReceipt`, `reconcileInflightWithServer`).
