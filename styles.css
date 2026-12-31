@@ -9,7 +9,7 @@
   font-family:"Be Vietnam Pro",-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",system-ui,sans-serif;
 }
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;background:var(--bg);color:var(--text);overflow:hidden;overscroll-behavior:none}
+html,body{height:100%;min-height:100%;background:var(--bg);color:var(--text);overflow:hidden;overscroll-behavior:none}
 body{-webkit-font-smoothing:antialiased;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 input,textarea,select{-webkit-user-select:text;user-select:text;font:inherit;color:inherit}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;touch-action:manipulation}
@@ -28,7 +28,14 @@ button:focus:not(:focus-visible){outline:none}
 @keyframes float3{to{transform:translate(10vmax,-12vmax) scale(1.15)}}
 
 /* ---------- shell ---------- */
-#app{position:relative;z-index:1;height:100vh;height:100dvh;max-width:480px;margin:0 auto;display:flex;flex-direction:column;padding-top:var(--sat)}
+#app{position:relative;z-index:1;width:100%;height:100vh;height:100dvh;max-width:480px;margin:0 auto;display:flex;flex-direction:column;padding-top:var(--sat)}
+/* iOS standalone PWA (Add to Home Screen): bypass WebKit 100dvh short-viewport bug */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html, body, #app { height: 100vh; min-height: 100vh; }
+  .aurora { height: 100vh; }
+}
+html.pwa, html.pwa body, html.pwa #app { height: 100vh; min-height: 100vh; }
+html.pwa .aurora { height: 100vh; }
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:4px 16px;flex:none}
 .brand{display:flex;align-items:center;gap:10px;min-width:0}
 .logo{width:36px;height:36px;border-radius:12px;background:var(--grad);display:grid;place-items:center;font-weight:800;font-size:18px;box-shadow:0 8px 24px rgba(124,92,255,.45);flex:none}

@@ -1357,11 +1357,15 @@ function applyLocalSafeAreaSim() {
   ) {
     document.documentElement.style.setProperty('--sat', '59px');
     document.documentElement.style.setProperty('--sab', '34px');
+    document.documentElement.classList.add('pwa');
   }
 }
 
 function init() {
   applyLocalSafeAreaSim();
+  if (window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches) {
+    document.documentElement.classList.add('pwa');
+  }
   buildKeypad();
   buildCatGrid();
   renderQuick();
