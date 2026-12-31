@@ -20,7 +20,7 @@
 <body>
   <div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
 
-  <div id="app">
+  <div id="app" data-tab="add">
     <header class="topbar">
       <div class="brand">
         <div class="logo">₫</div>
@@ -47,15 +47,15 @@
           <span class="seg-thumb" style="transform:translateX(0%)"></span>
           <button data-m="expense" class="active">Chi</button>
           <button data-m="income">Thu</button>
-          <button data-m="transfer">⇄ Chuyển ví</button>
+          <button data-m="transfer">Chuyển ví</button>
         </div>
 
         <div class="card month-card compact-card" id="summaryCard">
           <div class="mc-row">
             <button type="button" class="wallet-pill" id="entryWalletBtn" aria-label="Chọn ví">
-              <span class="wp-ic" id="entryWalletIc">💵</span>
+              <span class="wp-ic" id="entryWalletIc"></span>
               <span class="wp-meta">
-                <span class="wp-name"><span id="entryWalletName">Tiền mặt</span> <span class="chev">▾</span></span>
+                <span class="wp-name"><span id="entryWalletName">Tiền mặt</span> <svg class="ico chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5 5 5-5"/></svg></span>
                 <span class="wp-bal num" id="entryWalletBal">0₫</span>
               </span>
             </button>
@@ -81,8 +81,8 @@
           <div class="amount num empty" id="amount"><span id="amtMain">0</span><span class="amt-cur">₫</span></div>
           <div class="amount-hint" id="amtHint">Nhập số tiền hoặc chạm gợi ý → chọn danh mục</div>
           <div class="meta-row">
-            <label class="chip date-chip" id="dateChip">📅 <span id="dateLabel">Hôm nay</span><input type="date" id="dateInput" aria-label="Chọn ngày"></label>
-            <label class="chip note-chip">✏️ <input id="noteInput" maxlength="60" placeholder="Ghi chú…" autocomplete="off" enterkeyhint="done"></label>
+            <label class="chip date-chip" id="dateChip"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg> <span id="dateLabel">Hôm nay</span><input type="date" id="dateInput" aria-label="Chọn ngày"></label>
+            <label class="chip note-chip"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.500a2.100 2.100 0 0 1 3 3L8 19z"/></svg> <input id="noteInput" maxlength="60" placeholder="Ghi chú…" autocomplete="off" enterkeyhint="done"></label>
           </div>
         </div>
 
@@ -95,13 +95,13 @@
               <span class="tf-lbl">Từ</span>
               <select class="tf-sel" id="tfFrom" aria-label="Ví nguồn"></select>
             </div>
-            <button type="button" class="tf-swap" id="tfSwap" aria-label="Đảo ví">⇅</button>
+            <button type="button" class="tf-swap" id="tfSwap" aria-label="Đảo ví"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 20V4M4 8l4-4 4 4M16 4v16M12 16l4 4 4-4"/></svg></button>
             <div class="tf-row">
               <span class="tf-lbl">Đến</span>
               <select class="tf-sel" id="tfTo" aria-label="Ví đích"></select>
             </div>
           </div>
-          <button type="button" class="btn primary tf-submit" id="tfSubmit">⇄ Xác nhận chuyển ví</button>
+          <button type="button" class="btn primary tf-submit" id="tfSubmit">Xác nhận chuyển ví</button>
           <button type="button" class="tf-hint-btn" id="tfCreateWallet" hidden>+ Tạo thêm ví để chuyển tiền</button>
         </div>
 
@@ -113,15 +113,15 @@
           <div class="card-title"><span>Tổng tài sản</span><span id="nwWalletCount" class="muted">1 ví</span></div>
           <div class="nw-big num" id="nwTotal">0₫</div>
           <div class="nw-row">
-            <div class="nw-chip inc">Thu T<span id="nwMonth1"></span> <b class="num" id="nwIncome">0₫</b></div>
-            <div class="nw-chip exp">Chi T<span id="nwMonth2"></span> <b class="num" id="nwExpense">0₫</b></div>
+            <div class="nw-chip inc"><span>Thu T<span id="nwMonth1"></span></span> <b class="num" id="nwIncome">0₫</b></div>
+            <div class="nw-chip exp"><span>Chi T<span id="nwMonth2"></span></span> <b class="num" id="nwExpense">0₫</b></div>
           </div>
           <div class="nw-net">Ròng tháng này: <b class="num" id="nwNet">0₫</b></div>
         </div>
 
         <div class="btn-row wallet-actions">
           <button class="btn primary" id="btnNewWallet">+ Tạo ví mới</button>
-          <button class="btn" id="btnQuickTransfer">⇄ Chuyển ví</button>
+          <button class="btn" id="btnQuickTransfer">Chuyển ví</button>
         </div>
 
         <div class="sec-head">ĐANG HOẠT ĐỘNG (<span id="activeWalletCount">0</span>)</div>
@@ -141,9 +141,9 @@
           <button data-p="year">Năm</button>
         </div>
         <div class="period-nav">
-          <button id="prevPeriod" aria-label="Kỳ trước">‹</button>
+          <button id="prevPeriod" aria-label="Kỳ trước"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg></button>
           <div id="periodLabel">—</div>
-          <button id="nextPeriod" aria-label="Kỳ sau">›</button>
+          <button id="nextPeriod" aria-label="Kỳ sau"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
         </div>
         <div class="stack">
           <div class="card hero-stat">
@@ -193,7 +193,7 @@
       <div class="tab-indicator"></div>
       <button class="tab active" data-tab="add">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
-        <span>Ghi</span>
+        <span class="lbl-m">Ghi</span><span class="lbl-w">Tổng quan</span>
       </button>
       <button class="tab" data-tab="wallets">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M16 12.5h.01M3 10h18"/></svg>

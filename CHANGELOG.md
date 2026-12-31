@@ -1,5 +1,10 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r3 (31/12/2026) — Redesign UI/UX
+- Icon SVG thay emoji (`js/icons.js`); hiệu ứng hover, glow.
+- Dashboard cho laptop/tablet (từ 820px), 3 cột từ 1280px.
+- Cache `xu-v7`. Không đổi dữ liệu, sync, rules (schema vẫn 3).
+
 Mọi thay đổi đáng chú ý của dự án được ghi lại theo trình tự thời gian mới nhất ở trên.
 
 ## [2.0.0-r2] — 2026-12-30 (Deployed)
