@@ -84,6 +84,11 @@ export function nextTimestamp(prevUpdatedAt = 0, now = Date.now()) {
   return Math.max(cur, prev + 1, 1);
 }
 
+// Xoá ví = bia mộ (archived + order 1000): rules cấm xoá cứng document ví,
+// và giữ document lại để máy offline ghi vào ví này không tạo giao dịch mồ côi.
+export const DELETED_WALLET_ORDER = 1000;
+export const isDeletedWallet = w => Boolean(w && w.archived && w.order === DELETED_WALLET_ORDER);
+
 export function normalizeWallet(w, now = Date.now()) {
   if (!w || typeof w !== 'object') return null;
   const id = typeof w.id === 'string' && w.id.trim() ? w.id.trim().slice(0, 40) : newId();
@@ -281,6 +286,24 @@ export function countWalletTransactions(walletId, transactions) {
  * Run independent async write operations with bounded concurrency and
  * full fault isolation (Condition 2): one rejected op never blocks the rest.
  */
+/**
+ * Pack groups of writes into batches of at most `limit`, keeping order and
+ * never splitting a group (a group must commit atomically).
+ */
+export function packWriteGroups(groups, limit) {
+  const batches = [];
+  let current = [];
+  for (const group of groups) {
+    if (current.length && current.length + group.length > limit) {
+      batches.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
 export async function runIsolatedOps(ops, executor, concurrency = 20) {
   const succeeded = [];
   const rejected = [];
@@ -437,7 +460,8 @@ export function reconcileInflightWithServer(list, uid, kind, serverById, current
 
 export function computeNetWorth(wallets, transactions) {
   const balances = computeWalletBalances(wallets, transactions);
-  return Object.values(balances).reduce((sum, v) => sum + v, 0);
+  const gone = new Set((wallets || []).filter(isDeletedWallet).map(w => w.id));
+  return Object.entries(balances).reduce((sum, [id, v]) => (gone.has(id) ? sum : sum + v), 0);
 }
 
 export function computeCashflowSummary(transactions, fromMs = -Infinity, toMs = Infinity) {
@@ -485,11 +509,35 @@ export function ensureActiveCashWallet(wallets, now = Date.now()) {
     return { wallets: list, restoredCash: null, createdCash: false };
   }
   const cashIdx = list.findIndex(w => w.id === 'cash');
-  if (cashIdx >= 0) {
+  if (cashIdx >= 0 && !isDeletedWallet(list[cashIdx])) {
     const restored = {
       ...list[cashIdx],
       schemaVersion: SCHEMA_VERSION,
       archived: false,
+      updatedAt: nextTimestamp(list[cashIdx].updatedAt, now),
+    };
+    list[cashIdx] = restored;
+    return { wallets: list, restoredCash: restored, createdCash: false };
+  }
+  if (cashIdx >= 0) {
+    // 'cash' was explicitly deleted (tombstone): prefer restoring a non-deleted archived wallet first
+    const archIdx = list.findIndex(w => w.archived && !isDeletedWallet(w));
+    if (archIdx >= 0) {
+      const restored = {
+        ...list[archIdx],
+        schemaVersion: SCHEMA_VERSION,
+        archived: false,
+        updatedAt: nextTimestamp(list[archIdx].updatedAt, now),
+      };
+      list[archIdx] = restored;
+      return { wallets: list, restoredCash: restored, createdCash: false };
+    }
+    // All existing wallets are deleted tombstones → revive 'cash' and reset order to 0
+    const restored = {
+      ...list[cashIdx],
+      schemaVersion: SCHEMA_VERSION,
+      archived: false,
+      order: 0,
       updatedAt: nextTimestamp(list[cashIdx].updatedAt, now),
     };
     list[cashIdx] = restored;

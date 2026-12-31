@@ -39,6 +39,7 @@ import {
   toTransactionDoc,
   toMigratedReceiptDoc,
   runIsolatedOps,
+  packWriteGroups,
   upsertInflightReceipt,
   reconcileInflightWithServer,
   extractSignedInV2UnsyncedOps,
@@ -53,6 +54,7 @@ const LEGACY_V2_INFLIGHT_KEY = 'xu.sync.inflight.v2';
 const LEGACY_V2_BACKUP_KEY = 'xu.sync.pending_backups.v2';
 const MAX_REJECTED = 50;
 const MAX_INFLIGHT = 50;
+const BATCH_LIMIT = 450;
 const SESSION_ID = newId();
 const IS_EMULATOR =
   ['localhost', '127.0.0.1'].includes(location.hostname) &&
@@ -343,6 +345,19 @@ function docRefFor(uid, kind, id) {
   return doc(db, 'users', uid, 'ledger', id);
 }
 
+// Condition 2: an r1-origin (or not-yet-checked) tx must be deleted together
+// with its migrated_r1 receipt so it never resurrects.
+function needsR1Receipt(txId) {
+  return !migratedR1Ids.has(txId) && (r1SourceIds.has(txId) || !r1MigrationChecked);
+}
+
+function deletionReceipt(updatedAt) {
+  return toMigratedReceiptDoc({
+    migratedAt: Date.now(),
+    sourceUpdatedAt: Math.max(Date.now(), Number(updatedAt || 0)),
+  });
+}
+
 /**
  * Execute one isolated Firestore operation (Conditions 1, 2 & Wave 2):
  * - `create` uses setDoc
@@ -399,18 +414,10 @@ export async function executeSingleOp(uid, evt) {
   if (evt.op === 'delete') {
     trackInflight(uid, evt, null);
     try {
-      // Condition 2: deleting an r1-origin (or not-yet-checked) tx MUST write
-      // its migrated_r1 receipt atomically in the same writeBatch so it never resurrects.
-      const needsReceipt = evt.kind === 'tx' && !migratedR1Ids.has(evt.id) && (r1SourceIds.has(evt.id) || !r1MigrationChecked);
-      if (needsReceipt) {
-        const receiptRef = doc(db, 'users', uid, 'migrated_r1', evt.id);
-        const receipt = toMigratedReceiptDoc({
-          migratedAt: Date.now(),
-          sourceUpdatedAt: Math.max(Date.now(), Number(evt.updatedAt || 0)),
-        });
+      if (evt.kind === 'tx' && needsR1Receipt(evt.id)) {
         const batch = writeBatch(db);
         batch.delete(ref);
-        batch.set(receiptRef, receipt);
+        batch.set(docRefFor(uid, 'migrated_r1', evt.id), deletionReceipt(evt.updatedAt));
         await batch.commit();
         migratedR1Ids.add(evt.id);
       } else {
@@ -442,6 +449,72 @@ async function runIsolatedAndReport(uid, ops) {
   return res;
 }
 
+/**
+ * Delete a wallet with its transactions. commit() only resolves on server ack,
+ * so every batch is queued before any is awaited: offline (or app closed) the
+ * whole operation is already in Firestore's queue. Wallet tombstone + profile
+ * go in the last batch; up to BATCH_LIMIT writes the operation is atomic.
+ */
+async function commitDeleteWallet(uid, evt) {
+  const { wallet, profile, deletedTxs = [] } = evt;
+  if (!wallet) return;
+  const fail = err => {
+    console.error('[xu] delete wallet rejected', err);
+    clearInflight(uid, 'profile', '__profile__');
+    recordRejected(
+      { uid, kind: 'wallet', op: 'delete', id: wallet.id, data: wallet },
+      new Error(`Chưa xoá xong ví "${wallet.name}". ${humanizeSyncError(err)}`),
+    );
+  };
+
+  let batches;
+  try {
+    const receiptIds = [];
+    const groups = deletedTxs.map(t => {
+      const ref = docRefFor(uid, 'tx', t.id);
+      if (!needsR1Receipt(t.id)) return [b => b.delete(ref)];
+      const receiptRef = docRefFor(uid, 'migrated_r1', t.id);
+      const receipt = deletionReceipt(t.updatedAt);
+      receiptIds.push(t.id);
+      return [b => b.delete(ref), b => b.set(receiptRef, receipt)];
+    });
+    const walletDoc = toWalletDoc(wallet);
+    const tail = [b => b.update(docRefFor(uid, 'wallet', wallet.id), walletDoc)];
+    if (profile) tail.push(b => b.set(docRefFor(uid, 'profile'), profile));
+    groups.push(tail);
+    batches = packWriteGroups(groups, BATCH_LIMIT).map(writes => {
+      const batch = writeBatch(db);
+      writes.forEach(write => write(batch));
+      return batch;
+    });
+
+    // The delete supersedes pending edits/backups of these txs: drop them so a
+    // later session neither reports them as rejected nor restores them.
+    const ids = new Set(deletedTxs.map(t => t.id));
+    inflightOps = inflightOps.filter(r => !(r.uid === uid && r.kind === 'tx' && ids.has(r.id)));
+    const backups = loadPendingBackups();
+    if (backups[uid]?.transactions) {
+      backups[uid].transactions = backups[uid].transactions.filter(t => !ids.has(t?.id));
+      savePendingBackups(backups);
+    }
+    // Only wallet + profile are tracked: they ride in the last batch.
+    trackInflight(uid, { kind: 'wallet', op: 'update', id: wallet.id }, walletDoc);
+    if (profile) trackInflight(uid, { kind: 'profile', op: 'upsert' }, profile);
+
+    const results = await Promise.allSettled(batches.map(b => b.commit()));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) return fail(failed.reason);
+    receiptIds.forEach(id => migratedR1Ids.add(id));
+    clearInflight(uid, 'wallet', wallet.id);
+    if (profile) clearInflight(uid, 'profile', '__profile__');
+    if (!syncState.versionBlocked && syncState.rejectedItems.length === 0) {
+      setStatus(navigator.onLine ? 'synced' : 'offline', '');
+    }
+  } catch (err) {
+    fail(err);
+  }
+}
+
 async function handleLocalMutation(evt) {
   if (!evt || syncState.versionBlocked) return;
 
@@ -461,6 +534,10 @@ async function handleLocalMutation(evt) {
     if (evt.op === 'clearTransactions') {
       const ops = (evt.deletedIds || []).map(id => ({ kind: 'tx', op: 'delete', id }));
       await runIsolatedAndReport(uid, ops);
+      return;
+    }
+    if (evt.op === 'deleteWallet') {
+      await commitDeleteWallet(uid, evt);
       return;
     }
     if (evt.op === 'replaceAll' && evt.state) {
@@ -597,7 +674,7 @@ function attachRealtimeListeners(uid) {
           runIsolatedAndReport(uid, healOps).finally(() => {
             walletAutoHealInFlight = false;
           });
-          emitNotice('ℹ️ Không còn ví nào đang hoạt động — hệ thống đã tự khôi phục ví Tiền mặt.');
+          emitNotice(`ℹ️ Không còn ví nào đang hoạt động — hệ thống đã tự khôi phục ví ${restoredCash.name}.`);
         }
       }
       if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
@@ -1144,6 +1221,8 @@ function exposeTestHook() {
     updateWallet: store.updateWallet,
     archiveWallet: store.archiveWallet,
     unarchiveWallet: store.unarchiveWallet,
+    deleteWallet: store.deleteWallet,
+    getWalletDeletionPlan: store.getWalletDeletionPlan,
     setDefaultWallet: store.setDefaultWallet,
     importJSON: store.importJSON,
     exportJSON: store.exportJSON,

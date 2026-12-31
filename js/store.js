@@ -16,6 +16,8 @@ import {
   computeNetWorth,
   countWalletTransactions,
   ensureActiveCashWallet,
+  isDeletedWallet,
+  DELETED_WALLET_ORDER,
 } from './domain/ledger.js';
 
 export const CATEGORIES = EXPENSE_CATEGORIES;
@@ -129,7 +131,7 @@ export const getEntries = () => state.transactions;
 export const getTransactions = () => state.transactions;
 export const getWallets = () => state.wallets;
 export const getActiveWallets = () => state.wallets.filter(w => !w.archived);
-export const getArchivedWallets = () => state.wallets.filter(w => w.archived);
+export const getArchivedWallets = () => state.wallets.filter(w => w.archived && !isDeletedWallet(w));
 export const walletById = id => state.wallets.find(w => w.id === id) || null;
 export const getWalletBalances = () => computeWalletBalances(state.wallets, state.transactions);
 export const getNetWorth = () => computeNetWorth(state.wallets, state.transactions);
@@ -142,7 +144,7 @@ export function addWallet({ name, icon = 'wallet', color = '#38BDF8', initialBal
   const trimmed = String(name || '').trim().slice(0, 40);
   if (!trimmed) throw new Error('Vui lòng nhập tên ví');
   const now = Date.now();
-  const maxOrder = state.wallets.reduce((m, w) => Math.max(m, Number(w.order) || 0), 0);
+  const maxOrder = state.wallets.reduce((m, w) => (isDeletedWallet(w) ? m : Math.max(m, Number(w.order) || 0)), 0);
   const w = normalizeWallet({
     id: newId(),
     schemaVersion: SCHEMA_VERSION,
@@ -151,7 +153,7 @@ export function addWallet({ name, icon = 'wallet', color = '#38BDF8', initialBal
     color,
     initialBalance: Math.round(Number(initialBalance) || 0),
     archived: false,
-    order: Math.min(1000, maxOrder + 1),
+    order: Math.min(DELETED_WALLET_ORDER - 1, maxOrder + 1),
     createdAt: now,
     updatedAt: now,
   }, now);
@@ -165,7 +167,7 @@ export function addWallet({ name, icon = 'wallet', color = '#38BDF8', initialBal
 
 export function updateWallet(id, patch) {
   const i = state.wallets.findIndex(w => w.id === id);
-  if (i < 0) return null;
+  if (i < 0 || isDeletedWallet(state.wallets[i])) return null;
   const prev = state.wallets[i];
   const updated = normalizeWallet({
     ...prev,
@@ -175,6 +177,7 @@ export function updateWallet(id, patch) {
     updatedAt: nextTimestamp(prev.updatedAt),
   });
   if (!updated) throw new Error('Thông tin ví không hợp lệ');
+  if (updated.order >= DELETED_WALLET_ORDER) updated.order = DELETED_WALLET_ORDER - 1;
   state.wallets[i] = updated;
   state.wallets.sort((a, b) => a.order - b.order);
   ensureValidDefaultWallet(state);
@@ -206,6 +209,7 @@ export function archiveWallet(id) {
     ...prev,
     schemaVersion: SCHEMA_VERSION,
     archived: true,
+    order: Math.min(DELETED_WALLET_ORDER - 1, Number(prev.order) || 0),
     updatedAt: nextTimestamp(prev.updatedAt),
   };
   state.wallets[i] = updated;
@@ -219,9 +223,59 @@ export function archiveWallet(id) {
   return updated;
 }
 
+// Các khoản sẽ mất khi xoá ví. Khoản chuyển với ví còn tồn tại được giữ lại
+// để số dư của ví kia không đổi.
+export function getWalletDeletionPlan(id) {
+  const doomed = [];
+  let keptTransfers = 0;
+  for (const t of state.transactions) {
+    if (t.walletId !== id && t.toWalletId !== id) continue;
+    if (t.type === 'transfer') {
+      const other = walletById(t.walletId === id ? t.toWalletId : t.walletId);
+      if (other && !isDeletedWallet(other)) { keptTransfers += 1; continue; }
+    }
+    doomed.push(t);
+  }
+  return { doomed, keptTransfers };
+}
+
+export function deleteWallet(id) {
+  const i = state.wallets.findIndex(w => w.id === id);
+  if (i < 0 || isDeletedWallet(state.wallets[i])) throw new Error('Không tìm thấy ví');
+  const prev = state.wallets[i];
+  if (!prev.archived && state.wallets.filter(w => !w.archived).length <= 1) {
+    throw new Error('Phải giữ lại ít nhất 1 ví đang hoạt động');
+  }
+  const { doomed, keptTransfers } = getWalletDeletionPlan(id);
+  const ids = new Set(doomed.map(t => t.id));
+  state.transactions = state.transactions.filter(t => !ids.has(t.id));
+  const updated = {
+    ...prev,
+    schemaVersion: SCHEMA_VERSION,
+    archived: true,
+    order: DELETED_WALLET_ORDER,
+    initialBalance: 0,
+    updatedAt: nextTimestamp(prev.updatedAt),
+  };
+  state.wallets[i] = updated;
+  const prevDefault = state.defaultWalletId;
+  ensureValidDefaultWallet(state);
+  const changedDefault = state.defaultWalletId !== prevDefault;
+  if (changedDefault) state.profileUpdatedAt = nextTimestamp(state.profileUpdatedAt);
+  persist();
+  emitSync({
+    kind: 'bulk',
+    op: 'deleteWallet',
+    deletedTxs: doomed.map(t => ({ id: t.id, updatedAt: t.updatedAt })),
+    wallet: updated,
+    profile: changedDefault ? toProfileDoc(state) : null,
+  });
+  return { removed: doomed.length, keptTransfers };
+}
+
 export function unarchiveWallet(id) {
   const i = state.wallets.findIndex(w => w.id === id);
-  if (i < 0) throw new Error('Không tìm thấy ví');
+  if (i < 0 || isDeletedWallet(state.wallets[i])) throw new Error('Không tìm thấy ví');
   const prev = state.wallets[i];
   if (!prev.archived) return prev;
   const updated = {

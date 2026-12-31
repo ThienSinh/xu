@@ -57,3 +57,8 @@ Các quyết định kỹ thuật đã được Carbon đề xuất và Product 
 - **Quyết định:** Tách 3 đợt phát hành rõ ràng: (1) Sửa lỗi dữ liệu & Schema v2 → (2) Thu + Đa ví + Chuyển ví → (3) Redesign UI/UX & Design System. Danh mục Thu dùng 6 danh mục cố định (`salary`, `bonus`, `invest`, `side`, `gift`, `income_other`) trước.
 - **Lý do:** Giảm bán kính ảnh hưởng, kiểm thử độc lập từng tầng, giữ phạm vi gọn và đúng nhu cầu thực tế.
 - **Phương án đã loại bỏ:** Triển khai đồng thời cả 3 đợt và xây CRUD danh mục Thu tùy chỉnh ngay từ đầu.
+
+## ADR: Xoá ví bằng bia mộ (31/12/2026, bổ sung ADR-05)
+- Người dùng chọn xoá ví kèm giao dịch. Document ví vẫn không xoá cứng (`archived: true`, `order: 1000`).
+- Khoản chuyển với ví còn lại được giữ. Khoản ghi offline vào ví đã xoá vẫn hiện trong Lịch sử, không tính vào tổng tài sản.
+- v2.0-r4: deleteWallet dùng writeBatch ≤ 450 lệnh, gửi hết rồi mới chờ ack (commit() chỉ resolve khi server xác nhận). importJSON/clearAll vẫn gom lô 20 (lỗi ngoại tuyến đã biết).

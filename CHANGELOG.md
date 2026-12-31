@@ -1,5 +1,9 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r4 (31/12/2026) — Xoá ví
+- Xoá ví cùng khoản thu/chi; giữ khoản chuyển với ví còn lại.
+- Ví đã xoá là bia mộ (`archived` + `order: 1000`), không đổi schema hay rules. Cache `xu-v10`.
+
 ## v2.0-r3 (31/12/2026) — Redesign UI/UX
 - Icon SVG thay emoji (`js/icons.js`); hiệu ứng hover, glow.
 - Dashboard cho laptop/tablet (từ 820px), 3 cột từ 1280px.

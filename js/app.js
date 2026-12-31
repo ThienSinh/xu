@@ -16,7 +16,7 @@ import {
 import { bars, donut, heatmap } from './charts.js';
 import * as sync from './sync.js';
 import { icon } from './icons.js';
-import { computeCashflowSummary, isDuplicateSubmission } from './domain/ledger.js';
+import { computeCashflowSummary, isDuplicateSubmission, isDeletedWallet } from './domain/ledger.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -491,6 +491,7 @@ function openWalletForm(walletId = null) {
     ${existing && !existing.archived && !isDefault ? `<div class="set-row"><div><div class="sl">Ví mặc định</div><div class="ss">Tự chọn sẵn khi mở tab Ghi</div></div><button type="button" class="set-btn" id="wfSetDefault">Đặt mặc định</button></div>` : ''}
     ${existing && !existing.archived ? `<div class="set-row"><div><div class="sl">Lưu trữ ví</div><div class="ss">${canArchive ? 'Ẩn khỏi màn Ghi nhanh, giữ nguyên lịch sử & số dư' : 'Phải giữ lại ít nhất 1 ví đang hoạt động'}</div></div><button type="button" class="set-btn danger" id="wfArchive" ${canArchive ? '' : 'disabled'}>Lưu trữ</button></div>` : ''}
     ${existing && existing.archived ? `<div class="set-row"><div><div class="sl">Khôi phục ví</div><div class="ss">Hiện lại ví trong màn Ghi nhanh</div></div><button type="button" class="set-btn" id="wfUnarchive">Khôi phục</button></div>` : ''}
+    ${existing ? `<div class="set-row"><div><div class="sl">Xoá ví</div><div class="ss">${existing.archived || canArchive ? 'Xoá ví cùng các khoản thu chi của ví' : 'Phải giữ lại ít nhất 1 ví đang hoạt động'}</div></div><button type="button" class="set-btn danger" id="wfDelete" ${existing.archived || canArchive ? '' : 'disabled'}>Xoá</button></div>` : ''}
     <div class="btn-row"><button type="button" class="btn" id="wfCancel">Đóng</button><button type="button" class="btn primary" id="wfSave">${existing ? 'Lưu ví' : 'Tạo ví'}</button></div>
   `, body => {
     const initInput = $('#wfInit', body);
@@ -514,6 +515,8 @@ function openWalletForm(walletId = null) {
       };
     });
     $('#wfCancel', body).onclick = closeSheet;
+    const delBtn = $('#wfDelete', body);
+    if (delBtn) delBtn.onclick = () => confirmDeleteWallet(existing);
     const setDefBtn = $('#wfSetDefault', body);
     if (setDefBtn) setDefBtn.onclick = () => {
       try {
@@ -557,6 +560,26 @@ function openWalletForm(walletId = null) {
         retrigger($('#wfName', body), 'shake');
         toast('⚠️ ' + escapeHTML(err.message));
       }
+    };
+  });
+}
+
+function confirmDeleteWallet(w) {
+  const { doomed, keptTransfers } = store.getWalletDeletionPlan(w.id);
+  openSheet(`
+    <h3>Xoá ví “${escapeHTML(w.name)}”?</h3>
+    <p class="sync-desc"><b>${doomed.length} giao dịch</b> của ví sẽ bị xoá vĩnh viễn, không khôi phục được.${keptTransfers ? ` ${keptTransfers} khoản chuyển với ví khác được giữ để số dư ví đó không đổi.` : ''}</p>
+    <div class="btn-row"><button type="button" class="btn" id="wdExport">Xuất JSON trước</button></div>
+    <div class="btn-row"><button type="button" class="btn" id="wdCancel">Huỷ</button><button type="button" class="btn danger" id="wdConfirm">Xoá vĩnh viễn</button></div>
+  `, body => {
+    $('#wdExport', body).onclick = doExport;
+    $('#wdCancel', body).onclick = closeSheet;
+    $('#wdConfirm', body).onclick = () => {
+      try {
+        const { removed } = store.deleteWallet(w.id);
+        closeSheet();
+        toast(`🗑 Đã xoá ví "${escapeHTML(w.name)}" và ${removed} giao dịch`);
+      } catch (err) { toast('⚠️ ' + escapeHTML(err.message)); }
     };
   });
 }
@@ -751,7 +774,8 @@ function buildHistFilters() {
   ].map(([k, lbl]) => `<button class="fchip${ui.histType === k ? ' active' : ''}" data-type="${k}">${lbl}</button>`).join('');
 
   const walletWrap = $('#walletFilter');
-  const wallets = store.getWallets();
+  const wallets = store.getWallets().filter(w => !isDeletedWallet(w));
+  if (ui.histWallet !== 'all' && !wallets.some(w => w.id === ui.histWallet)) ui.histWallet = 'all';
   walletWrap.innerHTML = `<button class="fchip${ui.histWallet === 'all' ? ' active' : ''}" data-wallet="all">Mọi ví</button>` +
     wallets.map(w => `<button class="fchip${ui.histWallet === w.id ? ' active' : ''}" data-wallet="${w.id}">${walletIcon(w)} ${escapeHTML(w.name)}${w.archived ? ' (cũ)' : ''}</button>`).join('');
 
@@ -773,7 +797,7 @@ function buildHistFilters() {
 function walletLabel(id) {
   const w = store.walletById(id);
   if (!w) return id;
-  return `${w.name}${w.archived ? ' (lưu trữ)' : ''}`;
+  return `${w.name}${isDeletedWallet(w) ? ' (đã xoá)' : w.archived ? ' (lưu trữ)' : ''}`;
 }
 
 function matches(e, q) {
@@ -898,9 +922,10 @@ function openEdit(id) {
   if (!e) return;
   let type = e.type || 'expense';
   let cat = e.cat;
-  const wallets = store.getWallets();
+  // Ví đã xoá chỉ xuất hiện nếu chính khoản này đang dùng, để lưu không bị đổi ví ngầm
+  const wallets = store.getWallets().filter(w => !isDeletedWallet(w) || w.id === e.walletId || w.id === e.toWalletId);
   const walletOptions = (selectedId) => wallets.map(w =>
-    `<option value="${w.id}"${w.id === selectedId ? ' selected' : ''}>${escapeHTML(w.name)}${w.archived ? ' (lưu trữ)' : ''}</option>`).join('');
+    `<option value="${w.id}"${w.id === selectedId ? ' selected' : ''}>${escapeHTML(w.name)}${isDeletedWallet(w) ? ' (đã xoá)' : w.archived ? ' (lưu trữ)' : ''}</option>`).join('');
 
   const renderEditCats = (body) => {
     const wrap = $('#edCatField', body);
@@ -1228,7 +1253,7 @@ function updateSettingsFooter() {
   const count = store.getEntries().length;
   const wCount = store.getActiveWallets().length;
   const synced = Boolean(sync.getSyncState().user);
-  foot.textContent = `Xu v2.0-r3 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
+  foot.textContent = `Xu v2.0-r4 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
 }
 
 function openSettings() {
@@ -1242,7 +1267,7 @@ function openSettings() {
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập file JSON v1, v2 hoặc v3</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
     <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">${synced ? 'Chỉ dùng khi chưa đăng nhập để tránh trộn vào dữ liệu đám mây' : 'Thêm 60 ngày thu chi giả để xem thử'}</div></div><button class="set-btn" id="stDemo" ${synced ? 'disabled' : ''}>Tạo</button></div>
     <div class="set-row"><div><div class="sl">Xoá toàn bộ giao dịch</div><div class="ss">Giữ nguyên danh sách ví · Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
-    <div class="foot" id="stFoot">Xu v2.0-r3 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
+    <div class="foot" id="stFoot">Xu v2.0-r4 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
   `, body => {
     renderSyncCard($('#syncCard', body));
     const b = $('#stBudget', body);

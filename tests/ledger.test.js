@@ -223,3 +223,99 @@ describe('ledger domain core', () => {
     assert.equal(t3.updatedAt, 2000);
   });
 });
+
+// r4: xoá ví
+import { test as delTest } from 'node:test';
+import delAssert from 'node:assert/strict';
+import {
+  computeNetWorth as netR4,
+  isDeletedWallet as goneR4,
+  ensureActiveCashWallet as healR4,
+  DELETED_WALLET_ORDER as TOMB_ORDER,
+} from '../js/domain/ledger.js';
+
+delTest('ví đã xoá không tính vào tổng tài sản', () => {
+  const wallets = [{ id: 'a', initialBalance: 100 }, { id: 'b', initialBalance: 0, archived: true, order: 1000 }];
+  const tx = [{ type: 'transfer', amount: 30, walletId: 'a', toWalletId: 'b' }];
+  delAssert.equal(goneR4(wallets[1]), true);
+  delAssert.equal(goneR4({ archived: true, order: 2 }), false);
+  delAssert.equal(netR4(wallets, tx), 70);
+});
+
+delTest('r4: ensureActiveCashWallet không hồi sinh cash đã xoá khi còn ví lưu trữ, và reset order=0 nếu toàn bộ là bia mộ', () => {
+  const cashDeleted = { id: 'cash', name: 'Tiền mặt', icon: 'cash', color: '#34D399', initialBalance: 0, archived: true, order: TOMB_ORDER, createdAt: 1000, updatedAt: 1500 };
+  const bankArchived = { id: 'bank', name: 'Vietcombank', icon: 'bank', color: '#38BDF8', initialBalance: 0, archived: true, order: 1, createdAt: 1000, updatedAt: 1600 };
+
+  // Prefer restoring non-deleted archived wallet over deleted 'cash' tombstone
+  const r1 = healR4([cashDeleted, bankArchived], 2000);
+  delAssert.equal(r1.createdCash, false);
+  delAssert.equal(r1.restoredCash.id, 'bank');
+  delAssert.equal(r1.restoredCash.archived, false);
+  delAssert.equal(goneR4(r1.wallets.find(w => w.id === 'cash')), true);
+
+  // When all wallets are tombstones, revive 'cash' with order=0 so future archiving won't hide it as deleted
+  const bankDeleted = { ...bankArchived, order: TOMB_ORDER, updatedAt: 1700 };
+  const r2 = healR4([cashDeleted, bankDeleted], 3000);
+  delAssert.equal(r2.createdCash, false);
+  delAssert.equal(r2.restoredCash.id, 'cash');
+  delAssert.equal(r2.restoredCash.archived, false);
+  delAssert.equal(r2.restoredCash.order, 0);
+  delAssert.equal(goneR4({ ...r2.restoredCash, archived: true }), false);
+});
+
+delTest('r4: store.deleteWallet gom bulk deleteWallet, giữ transfer, và khoá update/unarchive trên ví đã xoá', async () => {
+  const mem = new Map();
+  const prevLS = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: k => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: k => mem.delete(k),
+    clear: () => mem.clear(),
+  };
+  try {
+    const store = await import('../js/store.js');
+    const events = [];
+    store.setSyncHandler(evt => events.push(evt));
+
+    const vcb = store.addWallet({ name: 'Vietcombank', icon: 'bank', color: '#38BDF8', initialBalance: 1000000 });
+    store.setDefaultWallet(vcb.id);
+    for (let i = 0; i < 55; i++) {
+      store.addEntry({ type: 'expense', amount: 10000, cat: 'food', walletId: vcb.id, note: `tx-${i}` });
+    }
+    const tr = store.addEntry({ type: 'transfer', amount: 200000, cat: 'transfer', walletId: vcb.id, toWalletId: 'cash', note: 'keep-me' });
+    events.length = 0;
+
+    const res = store.deleteWallet(vcb.id);
+    delAssert.equal(res.removed, 55);
+    delAssert.equal(res.keptTransfers, 1);
+
+    delAssert.equal(events.length, 1);
+    delAssert.equal(events[0].kind, 'bulk');
+    delAssert.equal(events[0].op, 'deleteWallet');
+    delAssert.equal(events[0].deletedTxs.length, 55);
+    for (const d of events[0].deletedTxs) {
+      delAssert.ok(d.id && Number.isFinite(d.updatedAt));
+    }
+    delAssert.equal(events[0].wallet.id, vcb.id);
+    delAssert.equal(events[0].wallet.archived, true);
+    delAssert.equal(events[0].wallet.order, TOMB_ORDER);
+    delAssert.equal(events[0].profile.defaultWalletId, 'cash');
+
+    delAssert.equal(store.getTransactions().length, 1);
+    delAssert.equal(store.getTransactions()[0].id, tr.id);
+    delAssert.throws(() => store.unarchiveWallet(vcb.id), /Không tìm thấy ví/);
+    delAssert.equal(store.updateWallet(vcb.id, { name: 'X' }), null);
+  } finally {
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+  }
+});
+
+import { packWriteGroups } from '../js/domain/ledger.js';
+
+delTest('packWriteGroups keeps order, never splits a group, respects the limit', () => {
+  const groups = [[1, 2], [3, 4], [5], [6, 7]];
+  delAssert.deepEqual(packWriteGroups(groups, 3), [[1, 2], [3, 4, 5], [6, 7]]);
+  delAssert.deepEqual(packWriteGroups(groups, 450), [[1, 2, 3, 4, 5, 6, 7]]);
+  delAssert.deepEqual(packWriteGroups([], 450), []);
+});
