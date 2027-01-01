@@ -18,6 +18,7 @@ import {
   ensureActiveCashWallet,
   isDeletedWallet,
   DELETED_WALLET_ORDER,
+  rebaseOnExisting,
 } from './domain/ledger.js';
 
 export const CATEGORIES = EXPENSE_CATEGORIES;
@@ -390,6 +391,8 @@ export function importJSON(text) {
   const prevProfileUpdatedAt = state.profileUpdatedAt;
   const next = normalizeState(s);
   next.ownerUid = ownerUid;
+  next.wallets = rebaseOnExisting(next.wallets, state.wallets);
+  next.transactions = rebaseOnExisting(next.transactions, state.transactions);
   next.profileUpdatedAt = nextTimestamp(prevProfileUpdatedAt);
   state = next;
   persist();

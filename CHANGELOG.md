@@ -1,5 +1,10 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r5 (01/01/2027) — Nhập JSON / Xoá toàn bộ khi mất mạng
+- Gửi hết `writeBatch` (≤ 450 lệnh) rồi mới chờ server, không còn gom lô 20.
+- Nhập JSON giữ `createdAt` của dữ liệu đang có và đặt `updatedAt` mới, để bản sao lưu cũ không bị rules từ chối.
+- Không đổi schema hay rules. Cache `xu-v11`.
+
 ## v2.0-r4 (31/12/2026) — Xoá ví
 - Xoá ví cùng khoản thu/chi; giữ khoản chuyển với ví còn lại.
 - Ví đã xoá là bia mộ (`archived` + `order: 1000`), không đổi schema hay rules. Cache `xu-v10`.

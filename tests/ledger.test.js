@@ -17,6 +17,7 @@ import {
   computeCashflowSummary,
   ensureActiveCashWallet,
   countWalletTransactions,
+  rebaseOnExisting,
 } from '../js/domain/ledger.js';
 
 describe('ledger domain core', () => {
@@ -318,4 +319,16 @@ delTest('packWriteGroups keeps order, never splits a group, respects the limit',
   delAssert.deepEqual(packWriteGroups(groups, 3), [[1, 2], [3, 4, 5], [6, 7]]);
   delAssert.deepEqual(packWriteGroups(groups, 450), [[1, 2, 3, 4, 5, 6, 7]]);
   delAssert.deepEqual(packWriteGroups([], 450), []);
+});
+
+describe('rebaseOnExisting (nhập JSON đè dữ liệu đang có)', () => {
+  it('giữ createdAt, đẩy updatedAt lên; mục mới giữ nguyên', () => {
+    const future = Date.now() + 60000;
+    const [old, fresh] = rebaseOnExisting(
+      [{ id: 'a', createdAt: 1, updatedAt: 2 }, { id: 'b', createdAt: 3, updatedAt: 4 }],
+      [{ id: 'a', createdAt: 10, updatedAt: future }],
+    );
+    assert.deepEqual(old, { id: 'a', createdAt: 10, updatedAt: future + 1 });
+    assert.deepEqual(fresh, { id: 'b', createdAt: 3, updatedAt: 4 });
+  });
 });

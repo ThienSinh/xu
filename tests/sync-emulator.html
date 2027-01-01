@@ -105,6 +105,62 @@
       renderAlert();
     }
 
+    async function runR5_1(results, T) {
+        // ============ R5-1 (offline import JSON + clear all, more than 20 writes) ============
+        let app5 = null;
+        let unsub5 = null;
+        try {
+          const email5 = `r5_${runId}@xu.local`;
+          const uid5 = await T().signInTestUser(email5, PASS);
+          const settled = () => !T().hasUnsyncedWrites() && sync.getSyncState().status === 'synced';
+          await waitFor(() => sync.getSyncState().user?.uid === uid5 && settled(), 'R5-1 signed in');
+          app5 = initializeApp({ ...firebaseConfig, projectId: 'demo-xu-test' }, `dev5_${runId}`);
+          const auth5 = getAuth(app5);
+          const db5 = getFirestore(app5);
+          connectAuthEmulator(auth5, 'http://127.0.0.1:9099', { disableWarnings: true });
+          connectFirestoreEmulator(db5, '127.0.0.1', 8080);
+          await signInWithEmailAndPassword(auth5, email5, PASS);
+          let dev5 = new Map();
+          unsub5 = onSnapshot(collection(db5, 'users', uid5, 'ledger'), snap => {
+            dev5 = new Map(snap.docs.map(d => [d.id, d.data()]));
+          });
+
+          const made = [];
+          for (let i = 0; i < 30; i++) made.push(T().addEntry({ amount: 10000 + i, cat: 'food', note: `r5-${i}` }));
+          await waitFor(() => dev5.size === 30 && settled(), 'R5-1 seeded', 30000);
+          const backup = T().exportJSON();
+          T().updateEntry(made[0].id, { amount: 99000 });
+          for (let i = 1; i <= 5; i++) T().removeEntry(made[i].id);
+          for (let i = 0; i < 25; i++) T().addEntry({ amount: 5000, cat: 'move', note: `r5-extra-${i}` });
+          await waitFor(() => dev5.size === 50 && settled(), 'R5-1 diverged from backup', 30000);
+
+          await T().goOffline();
+          T().importJSON(backup);
+          await sleep(1500);
+          assert(store.getTransactions().length === 30, `R5-1 offline import expected 30 local, got ${store.getTransactions().length}`);
+          await T().goOnline();
+          await waitFor(() => dev5.size === 30 && dev5.get(made[0].id)?.amount === 10000 && settled(), 'R5-1 import converged', 30000);
+
+          await T().goOffline();
+          T().clearAll();
+          await sleep(1500);
+          assert(store.getTransactions().length === 0, `R5-1 offline clear expected 0 local, got ${store.getTransactions().length}`);
+          await T().goOnline();
+          await waitFor(() => dev5.size === 0 && settled(), 'R5-1 clear converged', 30000);
+          assert(sync.getSyncState().rejectedItems.length === 0, `R5-1 rejected: ${JSON.stringify(sync.getSyncState().rejectedItems)}`);
+          results.phase1.caseR5_1_offline_bulk = { status: 'PASS' };
+        } catch (err) {
+          results.phase1.caseR5_1_offline_bulk = { status: 'FAIL', error: err?.stack || err?.message || String(err) };
+          await T().goOnline().catch(() => {});
+          T().clearTestLocalBuffers();
+          T().resetToGuestWorkspace();
+        } finally {
+          if (unsub5) unsub5();
+          if (app5) await deleteApp(app5).catch(() => {});
+          if (sync.getSyncState().user) await T().signOut({ force: true }).catch(() => {});
+        }
+    }
+
     async function runPhase1() {
       const results = { runId, phase1: {}, passed: true };
       const T = () => window.__XU_TEST__;
@@ -120,6 +176,13 @@
         sessionStorage.removeItem(SESSION_KEY);
         T().clearTestLocalBuffers();
         T().resetToGuestWorkspace();
+
+        if (params.get('only') === 'r5') { // chạy riêng R5-1, bỏ qua các ca khác
+          await runR5_1(results, T);
+          results.passed = results.phase1.caseR5_1_offline_bulk.status === 'PASS';
+          finish(results.passed, results);
+          return;
+        }
 
         // ============ WAVE 1 REGRESSION: 1A (offline mid-merge) ============
         const g1 = T().addEntry({ amount: 35000, cat: 'food', note: 'guest-merge-1' });
@@ -512,6 +575,8 @@
           T().clearTestLocalBuffers();
           T().resetToGuestWorkspace();
         }
+
+        await runR5_1(results, T);
 
         // Profile v1 → v3 preserving budget
         const uidV1 = await T().signInTestUser(`v1up_${runId}@xu.local`, PASS);

@@ -290,6 +290,15 @@ export function countWalletTransactions(walletId, transactions) {
  * Pack groups of writes into batches of at most `limit`, keeping order and
  * never splitting a group (a group must commit atomically).
  */
+// Ghi đè document đã có: rules bắt createdAt giữ nguyên và updatedAt không lùi.
+export function rebaseOnExisting(items, existing) {
+  const byId = new Map(existing.map(x => [x.id, x]));
+  return items.map(x => {
+    const prev = byId.get(x.id);
+    return prev ? { ...x, createdAt: prev.createdAt, updatedAt: nextTimestamp(prev.updatedAt) } : x;
+  });
+}
+
 export function packWriteGroups(groups, limit) {
   const batches = [];
   let current = [];

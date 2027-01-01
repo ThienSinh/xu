@@ -515,6 +515,89 @@ async function commitDeleteWallet(uid, evt) {
   }
 }
 
+/**
+ * Import JSON / clear all. Same rule as wallet deletion: queue every batch before
+ * awaiting any ack, so going offline or closing the app loses nothing. Atomic up
+ * to BATCH_LIMIT writes; larger operations span several batches.
+ */
+async function commitBulk(uid, evt) {
+  const isClear = evt.op === 'clearTransactions';
+  const fail = err => {
+    console.error(`[xu] ${evt.op} rejected`, err);
+    clearInflight(uid, 'profile', '__profile__');
+    const what = isClear ? 'Chưa xoá xong toàn bộ giao dịch' : 'Chưa nhập xong file';
+    recordRejected({ uid, kind: 'profile', op: evt.op }, new Error(`${what}. ${humanizeSyncError(err)}`));
+  };
+
+  try {
+    const next = isClear ? null : evt.state;
+    const txs = next?.transactions || [];
+    const keepTx = new Set(txs.map(t => t.id));
+    const deletedIds = (isClear ? evt.deletedIds : evt.prevTxIds || []).filter(id => !keepTx.has(id));
+
+    const receiptIds = [];
+    const groups = deletedIds.map(id => {
+      const ref = docRefFor(uid, 'tx', id);
+      if (!needsR1Receipt(id)) return [b => b.delete(ref)];
+      const receiptRef = docRefFor(uid, 'migrated_r1', id);
+      const receipt = deletionReceipt();
+      receiptIds.push(id);
+      return [b => b.delete(ref), b => b.set(receiptRef, receipt)];
+    });
+    const setGroup = (kind, id, data) => {
+      const ref = docRefFor(uid, kind, id);
+      groups.push([b => b.set(ref, data)]);
+    };
+
+    const touched = new Set(deletedIds);
+    let profile = null;
+    if (next) {
+      // set() covers create and update; timestamps were rebased in store.importJSON.
+      const keepWallets = new Set(next.wallets.map(w => w.id));
+      const archived = (evt.prevWallets || [])
+        .filter(w => !keepWallets.has(w.id) && !w.archived) // archive-only, never hard-delete
+        .map(w => ({ ...w, archived: true, updatedAt: nextTimestamp(w.updatedAt) }));
+      for (const w of [...next.wallets, ...archived]) {
+        touched.add(w.id);
+        setGroup('wallet', w.id, toWalletDoc(w));
+      }
+      for (const t of txs) {
+        touched.add(t.id);
+        setGroup('tx', t.id, toTransactionDoc(t));
+      }
+      profile = toProfileDoc(next);
+      setGroup('profile', null, profile); // last batch
+    }
+
+    const batches = packWriteGroups(groups, BATCH_LIMIT).map(writes => {
+      const batch = writeBatch(db);
+      writes.forEach(write => write(batch));
+      return batch;
+    });
+
+    // This operation supersedes pending edits/backups of the docs it touches.
+    inflightOps = inflightOps.filter(r => !(r.uid === uid && r.kind !== 'profile' && touched.has(r.id)));
+    saveInflight(inflightOps);
+    const backups = loadPendingBackups();
+    if (backups[uid]?.transactions) {
+      backups[uid].transactions = backups[uid].transactions.filter(t => !touched.has(t?.id));
+      savePendingBackups(backups);
+    }
+    if (profile) trackInflight(uid, { kind: 'profile', op: 'upsert' }, profile);
+
+    const results = await Promise.allSettled(batches.map(b => b.commit()));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) return fail(failed.reason);
+    receiptIds.forEach(id => migratedR1Ids.add(id));
+    if (profile) clearInflight(uid, 'profile', '__profile__');
+    if (!syncState.versionBlocked && syncState.rejectedItems.length === 0) {
+      setStatus(navigator.onLine ? 'synced' : 'offline', '');
+    }
+  } catch (err) {
+    fail(err);
+  }
+}
+
 async function handleLocalMutation(evt) {
   if (!evt || syncState.versionBlocked) return;
 
@@ -531,57 +614,8 @@ async function handleLocalMutation(evt) {
   const uid = currentUid;
 
   if (evt.kind === 'bulk') {
-    if (evt.op === 'clearTransactions') {
-      const ops = (evt.deletedIds || []).map(id => ({ kind: 'tx', op: 'delete', id }));
-      await runIsolatedAndReport(uid, ops);
-      return;
-    }
-    if (evt.op === 'deleteWallet') {
-      await commitDeleteWallet(uid, evt);
-      return;
-    }
-    if (evt.op === 'replaceAll' && evt.state) {
-      const keepTx = new Set((evt.state.transactions || []).map(t => t.id));
-      const keepWallets = new Set((evt.state.wallets || []).map(w => w.id));
-      const ops = [];
-      let cloudWalletsById = new Map();
-      try {
-        const ws = await getDocsFromServer(collection(db, 'users', uid, 'wallets'));
-        cloudWalletsById = new Map(ws.docs.map(d => [d.id, { id: d.id, ...d.data() }]));
-      } catch { /* fallback to local prevWallets when offline */ }
-
-      for (const id of evt.prevTxIds || []) {
-        if (!keepTx.has(id)) ops.push({ kind: 'tx', op: 'delete', id });
-      }
-      // Archive-only wallets: never hard-delete wallets; preserve immutable createdAt on update
-      for (const w of evt.state.wallets || []) {
-        const remote = cloudWalletsById.get(w.id);
-        if (remote) {
-          ops.push({
-            kind: 'wallet',
-            op: 'update',
-            id: w.id,
-            data: { ...w, createdAt: remote.createdAt, updatedAt: nextTimestamp(remote.updatedAt, w.updatedAt) },
-          });
-        } else {
-          ops.push({ kind: 'wallet', op: 'create', id: w.id, data: w });
-        }
-      }
-      for (const [id, remote] of cloudWalletsById.entries()) {
-        if (!keepWallets.has(id) && !remote.archived) {
-          ops.push({
-            kind: 'wallet',
-            op: 'update',
-            id,
-            data: { ...remote, schemaVersion: SCHEMA_VERSION, archived: true, updatedAt: nextTimestamp(remote.updatedAt) },
-          });
-        }
-      }
-      for (const t of evt.state.transactions || []) ops.push({ kind: 'tx', op: 'create', id: t.id, data: t });
-      ops.push({ kind: 'profile', op: 'upsert', data: evt.state });
-      await runIsolatedAndReport(uid, ops);
-      return;
-    }
+    if (evt.op === 'deleteWallet') await commitDeleteWallet(uid, evt);
+    else if (evt.op === 'clearTransactions' || (evt.op === 'replaceAll' && evt.state)) await commitBulk(uid, evt);
     return;
   }
 
@@ -1225,6 +1259,7 @@ function exposeTestHook() {
     getWalletDeletionPlan: store.getWalletDeletionPlan,
     setDefaultWallet: store.setDefaultWallet,
     importJSON: store.importJSON,
+    clearAll: store.clearAll,
     exportJSON: store.exportJSON,
     resetToGuestWorkspace: store.resetToGuestWorkspace,
     runR1MigrationNow: () => syncR1Migration(currentUid, authEpoch),

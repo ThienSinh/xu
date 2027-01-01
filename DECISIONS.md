@@ -62,3 +62,8 @@ Các quyết định kỹ thuật đã được Carbon đề xuất và Product 
 - Người dùng chọn xoá ví kèm giao dịch. Document ví vẫn không xoá cứng (`archived: true`, `order: 1000`).
 - Khoản chuyển với ví còn lại được giữ. Khoản ghi offline vào ví đã xoá vẫn hiện trong Lịch sử, không tính vào tổng tài sản.
 - v2.0-r4: deleteWallet dùng writeBatch ≤ 450 lệnh, gửi hết rồi mới chờ ack (commit() chỉ resolve khi server xác nhận). importJSON/clearAll vẫn gom lô 20 (lỗi ngoại tuyến đã biết).
+
+## ADR: Thao tác hàng loạt dùng writeBatch (01/01/2027, bổ sung ADR-04)
+- importJSON và clearAll xếp hết batch (≤ 450 lệnh) rồi mới chờ ack.
+- Đánh đổi: một document bị rules từ chối thì cả batch bị từ chối (trước đây chỉ mục đó).
+- Trên 450 lệnh chia nhiều batch, không còn nguyên tử.
