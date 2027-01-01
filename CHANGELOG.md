@@ -1,5 +1,11 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r6 (01/01/2027) — Tiếp cận (Đợt 3)
+- Cho phép phóng to màn hình (bỏ `user-scalable=no`); ô chọn ví/ngày dùng chữ 16px.
+- Sheet: khoá nền khi mở, đưa focus vào sheet, trả focus khi đóng.
+- Màu chữ phụ `--dim` đạt tương phản ≥ 4.5:1.
+- Không đổi dữ liệu, sync, rules. Cache `xu-v12`.
+
 ## v2.0-r5 (01/01/2027) — Nhập JSON / Xoá toàn bộ khi mất mạng
 - Gửi hết `writeBatch` (≤ 450 lệnh) rồi mới chờ server, không còn gom lô 20.
 - Nhập JSON giữ `createdAt` của dữ liệu đang có và đặt `updatedAt` mới, để bản sao lưu cũ không bị rules từ chối.

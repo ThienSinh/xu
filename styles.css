@@ -1,7 +1,7 @@
 :root{
   color-scheme:dark;
   --bg:#07070d;--card:rgba(255,255,255,.055);--card-b:rgba(255,255,255,.09);--row:#11111b;
-  --text:#f5f5fa;--muted:#9b9bb4;--dim:#5d5d75;
+  --text:#f5f5fa;--muted:#9b9bb4;--dim:#85859f;
   --a1:#7c5cff;--a2:#ff5caa;--a3:#ffb547;--good:#34d399;--bad:#ff5c7a;--info:#38bdf8;
   --grad:linear-gradient(135deg,var(--a1),var(--a2) 60%,var(--a3));
   --r:22px;--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px);
@@ -457,7 +457,7 @@ html.pwa #app { padding-top: calc(var(--sat) + 14px); }
   #app[data-tab="add"] #view-stats{display:block}
 
   .sheet{left:50%;right:auto;bottom:auto;top:50%;width:460px;max-width:calc(100vw - 32px);margin:0;border-radius:28px;border-bottom:1px solid var(--card-b);padding:22px 24px;opacity:0;visibility:hidden;pointer-events:none;transform:translate(-50%,-46%) scale(.96);transition:opacity .25s,transform .35s var(--spring),visibility .25s}
-  .sheet.open{opacity:1;visibility:visible;pointer-events:auto;transform:translate(-50%,-50%)}
+  .sheet.open{opacity:1;visibility:visible;pointer-events:auto;transform:translate(-50%,-50%);transition:opacity .25s,transform .35s var(--spring),visibility 0s}
   .sheet-grab{display:none}
   .toast{bottom:28px}
 
@@ -489,3 +489,7 @@ html.pwa #app { padding-top: calc(var(--sat) + 14px); }
 }
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+
+/* r6: ô nhập >= 16px để iOS không tự phóng to khi focus */
+.tf-sel,.date-chip input{font-size:16px}
+.sheet:focus{outline:none}

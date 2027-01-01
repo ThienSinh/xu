@@ -1,4 +1,4 @@
-const CACHE = 'xu-v11';
+const CACHE = 'xu-v12';
 const ASSETS = ['./', './index.html', './styles.css', './js/app.js', './js/store.js', './js/utils.js', './js/charts.js', './js/icons.js', './js/domain/ledger.js', './js/firebase-config.js', './js/sync.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {

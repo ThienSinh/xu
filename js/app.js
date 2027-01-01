@@ -1010,19 +1010,40 @@ function openEdit(id) {
 }
 
 /* =================== SHEET / SETTINGS / TOAST =================== */
+let sheetOpener = null;
+
+// inert: khi sheet mở thì khoá nền, khi đóng thì khoá sheet (không Tab lạc vào phần bị ẩn)
+function setSheetModal(open) {
+  const sheet = $('#sheet');
+  for (const el of document.body.children) {
+    if (['sheet', 'backdrop', 'toast'].includes(el.id) || el.tagName === 'SCRIPT') continue;
+    el.inert = open;
+  }
+  sheet.inert = !open;
+}
+
 function openSheet(html, onMount) {
+  if (!$('#sheet').classList.contains('open')) sheetOpener = document.activeElement;
+  setSheetModal(true);
   const body = $('#sheetBody');
   body.innerHTML = html;
   $('#sheet').scrollTop = 0;
   $('#sheet').classList.add('open');
   $('#backdrop').classList.add('open');
   if (onMount) onMount(body);
+  if (!$('#sheet').contains(document.activeElement)) $('#sheet').focus({ preventScroll: true });
 }
 
 function closeSheet() {
+  const wasOpen = $('#sheet').classList.contains('open');
   $('#sheet').classList.remove('open');
   $('#backdrop').classList.remove('open');
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  if (!wasOpen) return;
+  setSheetModal(false);
+  // Trả focus về nút đã mở sheet; bỏ qua ô nhập để không bật lại bàn phím
+  if (sheetOpener?.isConnected && sheetOpener.tagName !== 'INPUT') sheetOpener.focus({ preventScroll: true });
+  sheetOpener = null;
 }
 
 function setupSheetDrag() {
@@ -1253,7 +1274,7 @@ function updateSettingsFooter() {
   const count = store.getEntries().length;
   const wCount = store.getActiveWallets().length;
   const synced = Boolean(sync.getSyncState().user);
-  foot.textContent = `Xu v2.0-r5 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
+  foot.textContent = `Xu v2.0-r6 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
 }
 
 function openSettings() {
@@ -1267,7 +1288,7 @@ function openSettings() {
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập file JSON v1, v2 hoặc v3</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
     <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">${synced ? 'Chỉ dùng khi chưa đăng nhập để tránh trộn vào dữ liệu đám mây' : 'Thêm 60 ngày thu chi giả để xem thử'}</div></div><button class="set-btn" id="stDemo" ${synced ? 'disabled' : ''}>Tạo</button></div>
     <div class="set-row"><div><div class="sl">Xoá toàn bộ giao dịch</div><div class="ss">Giữ nguyên danh sách ví · Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
-    <div class="foot" id="stFoot">Xu v2.0-r5 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
+    <div class="foot" id="stFoot">Xu v2.0-r6 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
   `, body => {
     renderSyncCard($('#syncCard', body));
     const b = $('#stBudget', body);
