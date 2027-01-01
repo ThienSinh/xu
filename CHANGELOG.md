@@ -1,5 +1,11 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r8 (02/01/2027) — Giao diện Tactile Obsidian
+- Nền phẳng `#0B0D10`, màu nhấn hổ phách `#F59E0B`; bỏ nền aurora.
+- Header gộp: ví, tổng Chi/Thu tháng và ngân sách nằm cạnh hai nút.
+- Phím số 48px (máy thấp: 44px); xem trước số dư khi đang nhập; ví ở header nháy khi lưu.
+- Không đổi dữ liệu, sync, rules. Cache `xu-v14`.
+
 ## v2.0-r7 (01/01/2027) — Tiếp cận đợt 2 + biến màu
 - Vùng chạm >= 44px; nhãn cho ô ghi chú, ô tìm, tiêu đề sheet; viền focus bàn phím.
 - Nhãn `TB` không còn đè dòng "Chạm cột để xem".

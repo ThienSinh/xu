@@ -274,6 +274,18 @@ export function computeWalletBalances(wallets, transactions) {
   return balances;
 }
 
+/** Số dư dự kiến nếu ghi khoản đang nhập; null khi chưa đủ dữ liệu. */
+export function previewBalances(balances, type, amount, walletId, toWalletId = null) {
+  const amt = Math.round(Number(amount) || 0);
+  if (!(amt > 0) || !walletId) return null;
+  const current = id => Math.round(Number(balances?.[id]) || 0);
+  if (type === 'transfer') {
+    if (!toWalletId || toWalletId === walletId) return null;
+    return { from: current(walletId) - amt, to: current(toWalletId) + amt };
+  }
+  return { from: current(walletId) + (type === 'income' ? amt : -amt), to: null };
+}
+
 export function countWalletTransactions(walletId, transactions) {
   let count = 0;
   for (const t of transactions || []) {

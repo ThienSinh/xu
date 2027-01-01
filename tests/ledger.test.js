@@ -332,3 +332,16 @@ describe('rebaseOnExisting (nhập JSON đè dữ liệu đang có)', () => {
     assert.deepEqual(fresh, { id: 'b', createdAt: 3, updatedAt: 4 });
   });
 });
+
+describe('previewBalances', () => {
+  it('chi, thu, chuyển ví và thiếu dữ liệu', async () => {
+    const { previewBalances } = await import('../js/domain/ledger.js');
+    const bal = { cash: 100000, momo: 50000 };
+    assert.deepEqual(previewBalances(bal, 'expense', 120000, 'cash'), { from: -20000, to: null });
+    assert.deepEqual(previewBalances(bal, 'income', 20000, 'cash'), { from: 120000, to: null });
+    assert.deepEqual(previewBalances(bal, 'transfer', 30000, 'cash', 'momo'), { from: 70000, to: 80000 });
+    assert.equal(previewBalances(bal, 'expense', 0, 'cash'), null);
+    assert.equal(previewBalances(bal, 'transfer', 1000, 'cash', 'cash'), null);
+    assert.equal(previewBalances(bal, 'transfer', 1000, 'cash', null), null);
+  });
+});

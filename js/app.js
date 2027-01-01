@@ -16,7 +16,7 @@ import {
 import { bars, donut, heatmap } from './charts.js';
 import * as sync from './sync.js';
 import { icon } from './icons.js';
-import { computeCashflowSummary, isDuplicateSubmission, isDeletedWallet } from './domain/ledger.js';
+import { computeCashflowSummary, isDuplicateSubmission, isDeletedWallet, previewBalances } from './domain/ledger.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -70,7 +70,7 @@ let lastCommit = null;
 let conflictPromptOpen = false;
 
 function retrigger(el, cls) {
-  el.classList.remove('bump', 'shake', 'fly', 'hit');
+  el.classList.remove('bump', 'shake', 'fly', 'hit', 'flash');
   void el.offsetWidth;
   el.classList.add(cls);
 }
@@ -144,7 +144,22 @@ function renderAmount(bump = true) {
     const active = store.getActiveWallets();
     $('#tfSubmit').disabled = !(n > 0 && active.length >= 2 && ui.tfFrom && ui.tfTo && ui.tfFrom !== ui.tfTo);
   }
+  renderBalancePreview();
   if (bump) retrigger(el, 'bump');
+}
+
+function renderBalancePreview() {
+  const el = $('#balPreview');
+  const isTransfer = ui.mode === 'transfer';
+  const from = isTransfer ? ui.tfFrom : getEffectiveEntryWalletId();
+  const p = previewBalances(store.getWalletBalances(), ui.mode, effectiveAmount(), from, isTransfer ? ui.tfTo : null);
+  const money = (v, format) => `<b${v < 0 ? ' class="neg"' : ''}>${format(v)}</b>`;
+  if (!p) el.innerHTML = '';
+  else if (!isTransfer) el.innerHTML = `Số dư sau khi ghi: ${money(p.from, fmt)}`;
+  else {
+    const name = id => escapeHTML(store.walletById(id)?.name || '');
+    el.innerHTML = `${name(from)} còn ${money(p.from, fmtShort)} · ${name(ui.tfTo)} thành ${money(p.to, fmtShort)}`;
+  }
 }
 
 function pressKey(k) {
@@ -206,6 +221,7 @@ function renderTransferPanel() {
   $('#tfCreateWallet').hidden = active.length >= 2;
   const n = parseDigits(ui.raw);
   $('#tfSubmit').disabled = !(n > 0 && active.length >= 2 && from && to && from !== to);
+  renderBalancePreview();
 }
 
 function withCurrentTime(dayTs) {
@@ -234,8 +250,10 @@ function commit(catId, btn) {
   burst(btn, c, amount, type === 'income' ? '+' : '-');
   retrigger(btn, 'hit');
   retrigger($('#amount'), 'fly');
+  retrigger($('#entryWalletBtn'), 'flash');
   haptic(20);
   ui.raw = '';
+  renderBalancePreview();
   ui.dateTs = null;
   $('#noteInput').value = '';
   $('#noteInput').blur();
@@ -276,6 +294,7 @@ function commitTransfer() {
   retrigger($('#amount'), 'fly');
   haptic(20);
   ui.raw = '';
+  renderBalancePreview();
   ui.dateTs = null;
   $('#noteInput').value = '';
   $('#noteInput').blur();
@@ -372,6 +391,7 @@ function renderMonthCard() {
   const budget = store.getState().budget;
   const ring = $('#budgetRing');
   const sub = $('#mcSub');
+  const today = `<span class="mc-today">Hôm nay <b class="num">${fmtShort(todayCF.expense)}</b>${todayCF.income > 0 ? `<span class="td-inc"> · <b class="num">+${fmtShort(todayCF.income)}</b></span>` : ''}</span>`;
   if (budget > 0) {
     const pct = monthCF.expense / budget;
     const C = 2 * Math.PI * 24;
@@ -383,15 +403,16 @@ function renderMonthCard() {
     ring.style.display = '';
     const left = budget - monthCF.expense;
     const daysLeft = daysInMonth(now) - now.getDate() + 1;
-    sub.innerHTML = left >= 0
+    sub.innerHTML = `${today}<span class="mc-today"> · </span>` + (left >= 0
       ? `Còn <b>${fmtShort(left)}</b> · ~<b>${fmtShort(left / daysLeft)}</b>/ngày`
-      : `${icon('warn')} Vượt ngân sách <b style="color:var(--bad)">${fmtShort(-left)}</b>`;
+      : `${icon('warn')} Vượt ngân sách <b style="color:var(--bad)">${fmtShort(-left)}</b>`);
   } else {
     ring.style.display = 'none';
-    sub.textContent = '';
+    sub.innerHTML = today;
   }
 
   if (ui.mode === 'transfer') renderTransferPanel();
+  else renderBalancePreview();
 }
 
 function renderQuick() {
@@ -1276,7 +1297,7 @@ function updateSettingsFooter() {
   const count = store.getEntries().length;
   const wCount = store.getActiveWallets().length;
   const synced = Boolean(sync.getSyncState().user);
-  foot.textContent = `Xu v2.0-r7 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
+  foot.textContent = `Xu v2.0-r8 · ${count} giao dịch · ${wCount} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}`;
 }
 
 function openSettings() {
@@ -1290,7 +1311,7 @@ function openSettings() {
     <div class="set-row"><div><div class="sl">Khôi phục</div><div class="ss">Nhập file JSON v1, v2 hoặc v3</div></div><button class="set-btn" id="stImport">Nhập</button><input type="file" id="stFile" accept="application/json,.json" hidden></div>
     <div class="set-row"><div><div class="sl">Dữ liệu mẫu</div><div class="ss">${synced ? 'Chỉ dùng khi chưa đăng nhập để tránh trộn vào dữ liệu đám mây' : 'Thêm 60 ngày thu chi giả để xem thử'}</div></div><button class="set-btn" id="stDemo" ${synced ? 'disabled' : ''}>Tạo</button></div>
     <div class="set-row"><div><div class="sl">Xoá toàn bộ giao dịch</div><div class="ss">Giữ nguyên danh sách ví · Không thể hoàn tác</div></div><button class="set-btn danger" id="stClear">Xoá</button></div>
-    <div class="foot" id="stFoot">Xu v2.0-r7 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
+    <div class="foot" id="stFoot">Xu v2.0-r8 · ${s.transactions.length} giao dịch · ${store.getActiveWallets().length} ví · ${synced ? 'đồng bộ đám mây' : 'chỉ lưu trên thiết bị này'}</div>
   `, body => {
     renderSyncCard($('#syncCard', body));
     const b = $('#stBudget', body);
