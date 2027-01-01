@@ -1,5 +1,11 @@
 # CHANGELOG — Xu (`xu-chi-tieu`)
 
+## v2.0-r7 (01/01/2027) — Tiếp cận đợt 2 + biến màu
+- Vùng chạm >= 44px; nhãn cho ô ghi chú, ô tìm, tiêu đề sheet; viền focus bàn phím.
+- Nhãn `TB` không còn đè dòng "Chạm cột để xem".
+- Nền aurora còn 45% và `--dim` sáng hơn để chữ phụ đạt >= 4.5:1.
+- Màu trong `styles.css` gom thành biến. Không đổi dữ liệu, sync, rules. Cache `xu-v13`.
+
 ## v2.0-r6 (01/01/2027) — Tiếp cận (Đợt 3)
 - Cho phép phóng to màn hình (bỏ `user-scalable=no`); ô chọn ví/ngày dùng chữ 16px.
 - Sheet: khoá nền khi mở, đưa focus vào sheet, trả focus khi đóng.
